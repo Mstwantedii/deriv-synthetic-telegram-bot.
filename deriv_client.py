@@ -1,7 +1,6 @@
 import asyncio
 import json
-from collections import defaultdict
-from typing import Callable, Optional
+from typing import Callable
 
 import websockets
 
@@ -12,8 +11,26 @@ class DerivClient:
     def __init__(self, app_id: str, on_candle: Callable[[str, int, Candle], None]):
         self.app_id = app_id
         self.on_candle = on_candle
-        self._messages = {}
         self._counter = 0
+
+    async def get_active_symbols(self) -> list[dict]:
+        async with websockets.connect(
+            f"wss://ws.derivws.com/websockets/v3?app_id={self.app_id}",
+            ping_interval=20,
+            ping_timeout=20,
+        ) as websocket:
+            request_id = self._next_id()
+            await websocket.send(json.dumps({
+                "active_symbols": "brief",
+                "product_type": "basic",
+                "req_id": request_id,
+            }))
+            while True:
+                message = json.loads(await websocket.recv())
+                if message.get("req_id") == request_id:
+                    if "error" in message:
+                        raise RuntimeError(message["error"]["message"])
+                    return message.get("active_symbols", [])
 
     async def get_candles(self, symbol: str, granularity: int, count: int = 500) -> list[Candle]:
         candles = []

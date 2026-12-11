@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from statistics import fmean
-from typing import Iterable, Optional, Sequence
+from typing import Optional, Sequence
 
 
 @dataclass(frozen=True)
@@ -63,53 +63,43 @@ def atr(candles: Sequence[Candle], period: int = 14) -> Optional[float]:
     return fmean(ranges)
 
 
-def recent_swing(candles: Sequence[Candle], lookback: int = 20) -> tuple[Optional[float], Optional[float]]:
-    if len(candles) < lookback:
-        return None, None
-    window = candles[-lookback:-1]
-    return max(c.high for c in window), min(c.low for c in window)
-
-
-def has_bullish_mss(candles: Sequence[Candle]) -> bool:
-    if len(candles) < 7:
-        return False
-    prior = candles[-6:-1]
-    prior_high = max(c.high for c in prior)
-    return candles[-1].close > prior_high
-
-
-def has_bearish_mss(candles: Sequence[Candle]) -> bool:
-    if len(candles) < 7:
-        return False
-    prior = candles[-6:-1]
-    prior_low = min(c.low for c in prior)
-    return candles[-1].close < prior_low
-
-
-def has_bullish_fvg(candles: Sequence[Candle]) -> bool:
-    if len(candles) < 3:
-        return False
-    return candles[-1].low > candles[-3].high
-
-
-def has_bearish_fvg(candles: Sequence[Candle]) -> bool:
-    if len(candles) < 3:
-        return False
-    return candles[-1].high < candles[-3].low
-
-
-def detect_liquidity_sweep(candles: Sequence[Candle], lookback: int = 20) -> Optional[str]:
-    if len(candles) < lookback + 1:
-        return None
-    window = candles[-lookback - 1:-1]
-    current = candles[-1]
-    prior_high = max(c.high for c in window)
-    prior_low = min(c.low for c in window)
-    if current.high > prior_high and current.close < prior_high:
-        return "sell"
-    if current.low < prior_low and current.close > prior_low:
-        return "buy"
+def recent_sweep(
+    candles: Sequence[Candle],
+    direction: str,
+    lookback: int = 20,
+    max_age: int = 8,
+) -> Optional[tuple[int, float]]:
+    first = max(lookback, len(candles) - max_age - 1)
+    for index in range(len(candles) - 2, first - 1, -1):
+        prior = candles[index - lookback:index]
+        current = candles[index]
+        if direction == "buy":
+            level = min(c.low for c in prior)
+            if current.low < level and current.close > level:
+                return index, current.low
+        else:
+            level = max(c.high for c in prior)
+            if current.high > level and current.close < level:
+                return index, current.high
     return None
+
+
+def has_mss(candles: Sequence[Candle], direction: str, lookback: int = 5) -> bool:
+    if len(candles) < lookback + 1:
+        return False
+    prior = candles[-lookback - 1:-1]
+    if direction == "buy":
+        return candles[-1].close > max(c.high for c in prior)
+    return candles[-1].close < min(c.low for c in prior)
+
+
+def has_fvg_after(candles: Sequence[Candle], sweep_index: int, direction: str) -> bool:
+    for index in range(max(sweep_index + 2, 2), len(candles)):
+        if direction == "buy" and candles[index].low > candles[index - 2].high:
+            return True
+        if direction == "sell" and candles[index].high < candles[index - 2].low:
+            return True
+    return False
 
 
 def analyze(
@@ -118,7 +108,7 @@ def analyze(
     candles_5m: Sequence[Candle],
     candles_1m: Sequence[Candle],
 ) -> Optional[Signal]:
-    if len(candles_1m) < 21:
+    if len(candles_1m) < 30:
         return None
 
     close_15m = [c.close for c in candles_15m]
@@ -133,42 +123,37 @@ def analyze(
     if None in (ema50_15, ema200_15, ema50_5, current_5m, momentum, volatility):
         return None
 
-    sweep = detect_liquidity_sweep(candles_1m)
     entry = candles_1m[-1].close
 
-    bullish_trend = ema50_15 > ema200_15 and current_5m > ema50_5
+    bullish_trend = ema50_15 > ema200_15 and close_15m[-1] > ema50_15 and current_5m > ema50_5
+    bullish_sweep = recent_sweep(candles_1m, "buy")
     if (
         bullish_trend
-        and sweep == "buy"
-        and has_bullish_mss(candles_1m)
-        and has_bullish_fvg(candles_1m)
+        and bullish_sweep is not None
+        and has_mss(candles_1m, "buy")
+        and has_fvg_after(candles_1m, bullish_sweep[0], "buy")
         and momentum > 50
     ):
-        _, prior_low = recent_swing(candles_1m)
-        if prior_low is None:
-            return None
-        stop = min(prior_low, entry - 1.2 * volatility)
+        stop = bullish_sweep[1] - 0.2 * volatility
         risk = entry - stop
         if risk <= 0:
             return None
         return Signal("buy", symbol, entry, stop, entry + 3 * risk,
-                      "15m/5m bullish trend + liquidity sweep + MSS + FVG")
+                      "Bullish trend + recent sell-side sweep + later MSS + FVG")
 
-    bearish_trend = ema50_15 < ema200_15 and current_5m < ema50_5
+    bearish_trend = ema50_15 < ema200_15 and close_15m[-1] < ema50_15 and current_5m < ema50_5
+    bearish_sweep = recent_sweep(candles_1m, "sell")
     if (
         bearish_trend
-        and sweep == "sell"
-        and has_bearish_mss(candles_1m)
-        and has_bearish_fvg(candles_1m)
+        and bearish_sweep is not None
+        and has_mss(candles_1m, "sell")
+        and has_fvg_after(candles_1m, bearish_sweep[0], "sell")
         and momentum < 50
     ):
-        prior_high, _ = recent_swing(candles_1m)
-        if prior_high is None:
-            return None
-        stop = max(prior_high, entry + 1.2 * volatility)
+        stop = bearish_sweep[1] + 0.2 * volatility
         risk = stop - entry
         if risk <= 0:
             return None
         return Signal("sell", symbol, entry, stop, entry - 3 * risk,
-                      "15m/5m bearish trend + liquidity sweep + MSS + FVG")
+                      "Bearish trend + recent buy-side sweep + later MSS + FVG")
     return None
