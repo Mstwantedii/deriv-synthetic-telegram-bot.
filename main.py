@@ -13,7 +13,7 @@ from strategy import Candle, Signal, analyze
 
 load_dotenv()
 
-APP_ID = os.getenv("DERIV_APP_ID", "1089")
+APP_ID = os.getenv("DERIV_APP_ID", "").strip() or "1089"
 WATCH_SYMBOLS = [s.strip() for s in os.getenv("DERIV_SYMBOLS", "R_100,R_50").split(",") if s.strip()]
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -295,7 +295,14 @@ class SignalBot:
                     if offset is not None:
                         payload["offset"] = offset
                     async with session.post(url, json=payload) as response:
-                        response.raise_for_status()
+                        if response.status == 401:
+                            print("Telegram rejected the bot token (HTTP 401). Replace TELEGRAM_BOT_TOKEN in .env.")
+                            return
+                        if response.status >= 400:
+                            error_body = await response.text()
+                            raise RuntimeError(
+                                f"Telegram getUpdates returned HTTP {response.status}: {error_body}"
+                            )
                         data = await response.json()
                     if not data.get("ok"):
                         raise RuntimeError(f"Telegram getUpdates failed: {data}")
