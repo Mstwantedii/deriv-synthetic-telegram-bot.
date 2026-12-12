@@ -4,3 +4,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 backtest-results.json
+trade-results.sqlite3
+trade-results.sqlite3-shm
+trade-results.sqlite3-wal

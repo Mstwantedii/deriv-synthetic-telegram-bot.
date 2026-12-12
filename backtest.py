@@ -23,15 +23,14 @@ def resample(candles: list[Candle], seconds: int) -> list[Candle]:
 
 async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
     client = DerivClient(app_id, lambda *args: None)
-    candles_1m = await client.get_candles(symbol, 60, count)
-    candles_15m = resample(candles_1m, 900)
-    candles_5m = resample(candles_1m, 300)
+    candles_5m = await client.get_candles(symbol, 300, count)
+    candles_15m = resample(candles_5m, 900)
+    candles_1h = resample(candles_5m, 3600)
+    candles_4h = resample(candles_5m, 14400)
     trades = []
     active = None
 
-    start = 200
-    for index in range(start, len(candles_1m)):
-        current = candles_1m[index]
+    for index, current in enumerate(candles_5m):
         if active is not None:
             if active["direction"] == "buy":
                 if current.low <= active["stop"]:
@@ -53,13 +52,18 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
                     active = None
             continue
 
-        historical_1m = candles_1m[max(0, index - 250):index + 1]
-        historical_5m = candles_5m[:0]
-        historical_15m = candles_15m[:0]
         epoch = current.epoch
-        historical_5m = [c for c in candles_5m if c.epoch <= epoch][-250:]
-        historical_15m = [c for c in candles_15m if c.epoch <= epoch][-250:]
-        signal = analyze(symbol, historical_15m, historical_5m, historical_1m)
+        history_15m = [c for c in candles_15m if c.epoch + 900 <= epoch + 300]
+        history_1h = [c for c in candles_1h if c.epoch + 3600 <= epoch + 300]
+        history_4h = [c for c in candles_4h if c.epoch + 14400 <= epoch + 300]
+        history_5m = candles_5m[max(0, index - 499):index + 1]
+        if len(history_4h) >= 200:
+            trend, trend_label = history_4h[-240:], "4h"
+        elif len(history_1h) >= 200:
+            trend, trend_label = history_1h[-240:], "1h"
+        else:
+            continue
+        signal = analyze(symbol, trend, history_15m[-240:], history_5m, trend_label)
         if signal:
             active = {
                 "direction": signal.direction,
@@ -77,6 +81,7 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
         "wins": wins,
         "losses": losses,
         "win_rate": round(wins / len(trades) * 100, 2) if trades else 0,
+        "net_r": round(wins * 3 - losses, 2),
         "trades": trades,
     }
 
@@ -85,7 +90,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Backtest the Deriv synthetic SMC strategy")
     parser.add_argument("--app-id", default="1089")
     parser.add_argument("--symbol", default="R_100")
-    parser.add_argument("--count", type=int, default=5000)
+    parser.add_argument("--count", type=int, default=15000)
     parser.add_argument("--output", default="backtest-results.json")
     args = parser.parse_args()
     result = asyncio.run(run_backtest(args.app_id, args.symbol, args.count))

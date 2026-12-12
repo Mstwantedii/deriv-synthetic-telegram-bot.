@@ -20,34 +20,28 @@ class Signal:
     stop: float
     take_profit: float
     reason: str
-    timeframe: str = "1m"
+    timeframe: str = "5m"
 
 
 def ema(values: Sequence[float], period: int) -> Optional[float]:
     if len(values) < period:
         return None
-    k = 2 / (period + 1)
+    multiplier = 2 / (period + 1)
     result = fmean(values[:period])
     for value in values[period:]:
-        result = value * k + result * (1 - k)
+        result = value * multiplier + result * (1 - multiplier)
     return result
 
 
 def rsi(values: Sequence[float], period: int = 14) -> Optional[float]:
     if len(values) <= period:
         return None
-    gains = []
-    losses = []
-    for previous, current in zip(values[-period - 1:-1], values[-period:]):
-        change = current - previous
-        gains.append(max(change, 0))
-        losses.append(max(-change, 0))
-    average_gain = fmean(gains)
-    average_loss = fmean(losses)
+    changes = [right - left for left, right in zip(values[-period - 1:-1], values[-period:])]
+    average_gain = fmean(max(change, 0) for change in changes)
+    average_loss = fmean(max(-change, 0) for change in changes)
     if average_loss == 0:
         return 100.0
-    rs = average_gain / average_loss
-    return 100 - (100 / (1 + rs))
+    return 100 - 100 / (1 + average_gain / average_loss)
 
 
 def atr(candles: Sequence[Candle], period: int = 14) -> Optional[float]:
@@ -74,27 +68,31 @@ def recent_sweep(
         prior = candles[index - lookback:index]
         current = candles[index]
         if direction == "buy":
-            level = min(c.low for c in prior)
+            level = min(candle.low for candle in prior)
             if current.low < level and current.close > level:
                 return index, current.low
         else:
-            level = max(c.high for c in prior)
+            level = max(candle.high for candle in prior)
             if current.high > level and current.close < level:
                 return index, current.high
     return None
 
 
-def has_mss(candles: Sequence[Candle], direction: str, lookback: int = 5) -> bool:
+def has_structure_shift(
+    candles: Sequence[Candle],
+    direction: str,
+    lookback: int = 5,
+) -> bool:
     if len(candles) < lookback + 1:
         return False
     prior = candles[-lookback - 1:-1]
     if direction == "buy":
-        return candles[-1].close > max(c.high for c in prior)
-    return candles[-1].close < min(c.low for c in prior)
+        return candles[-1].close > max(candle.high for candle in prior)
+    return candles[-1].close < min(candle.low for candle in prior)
 
 
-def has_fvg_after(candles: Sequence[Candle], sweep_index: int, direction: str) -> bool:
-    for index in range(max(sweep_index + 2, 2), len(candles)):
+def has_fvg_after(candles: Sequence[Candle], start_index: int, direction: str) -> bool:
+    for index in range(max(start_index + 2, 2), len(candles)):
         if direction == "buy" and candles[index].low > candles[index - 2].high:
             return True
         if direction == "sell" and candles[index].high < candles[index - 2].low:
@@ -104,56 +102,71 @@ def has_fvg_after(candles: Sequence[Candle], sweep_index: int, direction: str) -
 
 def analyze(
     symbol: str,
-    candles_15m: Sequence[Candle],
-    candles_5m: Sequence[Candle],
-    candles_1m: Sequence[Candle],
+    trend_candles: Sequence[Candle],
+    confirmation_15m: Sequence[Candle],
+    entry_5m: Sequence[Candle],
+    trend_label: str = "4h",
 ) -> Optional[Signal]:
-    if len(candles_1m) < 30:
+    if len(trend_candles) < 200 or len(confirmation_15m) < 50 or len(entry_5m) < 30:
         return None
 
-    close_15m = [c.close for c in candles_15m]
-    close_5m = [c.close for c in candles_5m]
-    close_1m = [c.close for c in candles_1m]
-    ema50_15 = ema(close_15m, 50)
-    ema200_15 = ema(close_15m, 200)
-    ema50_5 = ema(close_5m, 50)
-    current_5m = candles_5m[-1].close if candles_5m else None
-    momentum = rsi(close_1m, 14)
-    volatility = atr(candles_1m, 14)
-    if None in (ema50_15, ema200_15, ema50_5, current_5m, momentum, volatility):
+    trend_closes = [candle.close for candle in trend_candles]
+    confirmation_closes = [candle.close for candle in confirmation_15m]
+    entry_closes = [candle.close for candle in entry_5m]
+    trend_ema50 = ema(trend_closes, 50)
+    trend_ema200 = ema(trend_closes, 200)
+    confirm_ema50 = ema(confirmation_closes, 50)
+    momentum = rsi(entry_closes)
+    volatility = atr(entry_5m)
+    if None in (trend_ema50, trend_ema200, confirm_ema50, momentum, volatility):
         return None
 
-    entry = candles_1m[-1].close
+    entry = entry_5m[-1].close
+    trend_up = trend_ema50 > trend_ema200 and trend_closes[-1] > trend_ema50
+    trend_down = trend_ema50 < trend_ema200 and trend_closes[-1] < trend_ema50
+    confirmed_up = confirmation_closes[-1] > confirm_ema50 and has_structure_shift(
+        confirmation_15m, "buy", lookback=5
+    )
+    confirmed_down = confirmation_closes[-1] < confirm_ema50 and has_structure_shift(
+        confirmation_15m, "sell", lookback=5
+    )
 
-    bullish_trend = ema50_15 > ema200_15 and close_15m[-1] > ema50_15 and current_5m > ema50_5
-    bullish_sweep = recent_sweep(candles_1m, "buy")
-    if (
-        bullish_trend
-        and bullish_sweep is not None
-        and has_mss(candles_1m, "buy")
-        and has_fvg_after(candles_1m, bullish_sweep[0], "buy")
-        and momentum > 50
+    for direction, trend_ok, confirmation_ok, momentum_ok in (
+        ("buy", trend_up, confirmed_up, momentum > 50),
+        ("sell", trend_down, confirmed_down, momentum < 50),
     ):
-        stop = bullish_sweep[1] - 0.2 * volatility
-        risk = entry - stop
-        if risk <= 0:
-            return None
-        return Signal("buy", symbol, entry, stop, entry + 3 * risk,
-                      "Bullish trend + recent sell-side sweep + later MSS + FVG")
+        sweep = recent_sweep(entry_5m, direction)
+        if not (trend_ok and confirmation_ok and momentum_ok and sweep):
+            continue
+        if not has_structure_shift(entry_5m, direction) or not has_fvg_after(
+            entry_5m, sweep[0], direction
+        ):
+            continue
 
-    bearish_trend = ema50_15 < ema200_15 and close_15m[-1] < ema50_15 and current_5m < ema50_5
-    bearish_sweep = recent_sweep(candles_1m, "sell")
-    if (
-        bearish_trend
-        and bearish_sweep is not None
-        and has_mss(candles_1m, "sell")
-        and has_fvg_after(candles_1m, bearish_sweep[0], "sell")
-        and momentum < 50
-    ):
-        stop = bearish_sweep[1] + 0.2 * volatility
+        if direction == "buy":
+            stop = sweep[1] - 0.2 * volatility
+            risk = entry - stop
+            if risk <= 0:
+                continue
+            return Signal(
+                "buy",
+                symbol,
+                entry,
+                stop,
+                entry + 3 * risk,
+                f"{trend_label} trend + 15m structure confirmation + 5m sweep/MSS/FVG",
+            )
+
+        stop = sweep[1] + 0.2 * volatility
         risk = stop - entry
         if risk <= 0:
-            return None
-        return Signal("sell", symbol, entry, stop, entry - 3 * risk,
-                      "Bearish trend + recent buy-side sweep + later MSS + FVG")
+            continue
+        return Signal(
+            "sell",
+            symbol,
+            entry,
+            stop,
+            entry - 3 * risk,
+            f"{trend_label} trend + 15m structure confirmation + 5m sweep/MSS/FVG",
+        )
     return None

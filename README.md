@@ -1,62 +1,48 @@
-# Deriv Synthetic Telegram Signal Bot
+# Deriv Synthetic Telegram Setup Bot
 
-This bot scans Deriv synthetic indices for a **Liquidity Sweep + Market Structure Shift + Fair Value Gap** setup and sends entry-level alerts to Telegram. It is a signal/analysis tool, not an automated trade executor.
+This bot reads Deriv synthetic-index candles and reports rule-based technical setups. It never places orders, and no pattern can guarantee a win or exact fill.
 
-## Strategy
+## Supported markets
 
-- **Trend timeframe** (15 minutes by default): EMA 50/EMA 200 determines broader trend.
-- **5-minute chart:** EMA 50 confirms intermediate direction.
-- **1-minute chart:** a recent liquidity sweep must be followed by MSS and FVG; RSI 14 and ATR 14 confirm the entry and stop.
-- **Risk/reward:** 1:3 by default.
-- Entries use the latest completed 1-minute candle close; the current unfinished candle is ignored.
-- The 5/10/15/30-minute timeframe argument selects the trend timeframe. The structure and entry charts remain 5m and 1m.
+The active-symbol list is filtered to:
 
-This is pattern-based synthetic market analysis, not proof of institutional order flow. Test a setup statistically before risking funds.
+- Volatility 50 and 75
+- Volatility 10s, 25s, 50s, 75s, and 100s
+- Jump 50 and 75
 
-## Run locally
+Volatility 10, 25, 100, 150s and Jump 10, 25, 100 are excluded. `/markets` shows which allowed markets Deriv currently exposes.
+
+## Telegram commands
+
+- `/scan` opens pair-selection buttons; choose one market or **Scan all allowed markets**.
+- `/scan v75` scans one market directly; `/scan all` scans all allowed active markets.
+- When a scan finds setups, use the displayed **Run setup** button to request a fresh, detailed setup. When none are found, the bot still offers a pair-selection button.
+- `/setup` opens pair-selection buttons; `/setup v75` requests one setup directly.
+- `/result` lists open setups and lets you record a win or loss.
+- `/result win SETUP_ID EXIT_PRICE` or `/result loss SETUP_ID EXIT_PRICE` computes the actual R multiple from the recorded entry and stop.
+- `/markets` lists supported active pairs; `/start` and `/help` show command help.
+
+The setup uses a 4-hour trend if 200 completed 4h candles are available; otherwise it falls back to 1-hour trend. Both require 200 trend candles. It then checks 15-minute trend/structure confirmation and a 5-minute liquidity sweep followed by structure shift and fair-value gap. Entries use a completed 5-minute close. A target is calculated at 3R from the stop; the bot cannot guarantee that market price will reach it, or account for spread, slippage, or execution.
+
+The built-in result buttons assume a win reached the planned target (+3R) or a loss reached the stop (-1R). Use the actual-exit command to report realized R. Results persist locally in `trade-results.sqlite3`, which is ignored by Git.
+
+## Run in Codespaces
 
 ```bash
-python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
 python main.py
 ```
 
-Fill `.env` with:
+Set `TELEGRAM_BOT_TOKEN` in the ignored `.env` file. `DERIV_APP_ID` may be left blank; the client uses its configured default. Do not put Telegram or Deriv account tokens in source files or commit them.
 
-- `TELEGRAM_BOT_TOKEN`
-- Optional `TELEGRAM_CHAT_ID` for background alerts (send `/start` to the bot first).
-- Optional `DERIV_APP_ID` (defaults to public test app ID `1089`)
-- Optional `DERIV_SYMBOLS` for background alerts (comma-separated Deriv symbols, for example `R_100,R_75`).
+Keep one process polling a Telegram bot token. Stop any previous `bot.py`/`main.py` process before starting the current `main.py`; Telegram returns HTTP 409 if another process is already polling.
 
-The bot resolves market aliases such as `v75`, `v75s`, and `jump50` from Deriv's active-symbol catalogue. `/markets` lists markets Deriv currently reports as available. Volatility 150 (1s) is intentionally excluded.
-
-Telegram commands:
-
-```text
-/signal v75 15Min
-/signal jump50 5Min 5
-/analyze v75
-/scan 15Min
-/markets
-```
-
-`/signal` returns a setup only when the full strategy conditions are confirmed; otherwise it explicitly reports no confirmed setup. A risk budget is informational only—the bot does not calculate contract size or place orders.
-
-To create a Telegram bot, message `@BotFather`, run `/newbot`, and copy the returned token into `.env`. Send `/start` to the bot.
-
-## Backtest
+## Backtest and tests
 
 ```bash
-python backtest.py --symbol R_100 --count 5000
-```
-
-The result is written to `backtest-results.json`. Fetching more historical 1-minute data may require pagination and a registered Deriv app ID.
-
-## Test
-
-```bash
-pip install pytest
+python backtest.py --symbol 1HZ75V --count 15000
 pytest -q
 ```
+
+Backtests are historical estimates only; confirm data availability and verify strategy performance over a large sample before risking money.

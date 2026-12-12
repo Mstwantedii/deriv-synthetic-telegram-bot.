@@ -1,8 +1,9 @@
 import asyncio
 import os
 import re
+import sqlite3
 import time
-from collections import defaultdict
+from pathlib import Path
 
 import aiohttp
 from dotenv import load_dotenv
@@ -11,22 +12,20 @@ from deriv_client import DerivClient
 from strategy import Candle, Signal, analyze
 
 
-load_dotenv()
+load_dotenv(override=True)
 
 APP_ID = os.getenv("DERIV_APP_ID", "").strip() or "1089"
-WATCH_SYMBOLS = [s.strip() for s in os.getenv("DERIV_SYMBOLS", "R_100,R_50").split(",") if s.strip()]
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-ANALYSIS_INTERVAL = float(os.getenv("ANALYSIS_INTERVAL_SECONDS", "5"))
-SIGNAL_COOLDOWN_SECONDS = float(os.getenv("SIGNAL_COOLDOWN_SECONDS", "300"))
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+DATABASE_PATH = Path(os.getenv("RESULTS_DATABASE", "trade-results.sqlite3"))
 
-TIMEFRAMES = {900: "15m", 300: "5m", 60: "1m"}
-REQUEST_TIMEFRAMES = {
-    "5": 300, "5m": 300, "5min": 300,
-    "10": 600, "10m": 600, "10min": 600,
-    "15": 900, "15m": 900, "15min": 900,
-    "30": 1800, "30m": 1800, "30min": 1800,
+ALLOWED_ALIASES = {
+    "v50", "v75",
+    "v10s", "v25s", "v50s", "v75s", "v100s",
+    "jump50", "jump75",
 }
+SCAN_ALL_KEY = "scan:all"
+MARKET_PREFIX = "market:"
 
 
 def normalize(value: str) -> str:
@@ -40,13 +39,13 @@ def market_alias(display_name: str) -> str | None:
         if not match:
             return None
         index = match.group(1)
-        is_one_second = "1s" in name or "1 sec" in name
-        if is_one_second and index == "150":
-            return None
-        return f"v{index}{'s' if is_one_second else ''}"
+        is_one_second = bool(re.search(r"\(1s\)|1\s*second|1\s*sec", name))
+        alias = f"v{index}{'s' if is_one_second else ''}"
+        return alias if alias in ALLOWED_ALIASES else None
     if "jump" in name:
         match = re.search(r"jump\s*(\d+)", name)
-        return f"jump{match.group(1)}" if match else None
+        alias = f"jump{match.group(1)}" if match else ""
+        return alias if alias in ALLOWED_ALIASES else None
     return None
 
 
@@ -58,34 +57,105 @@ def market_decimals(market: dict) -> int:
     return len(value.split(".", 1)[1]) if "." in value else 0
 
 
-def format_signal(signal: Signal, display_name: str, timeframe: str, decimals: int = 5) -> str:
+def format_price(value: float, market: dict) -> str:
+    return f"{value:.{market_decimals(market)}f}"
+
+
+def make_keyboard(rows: list[list[tuple[str, str]]]) -> dict:
+    return {"inline_keyboard": [
+        [{"text": label, "callback_data": data} for label, data in row]
+        for row in rows
+    ]}
+
+
+def market_keyboard(markets: list[dict], action: str) -> dict:
+    buttons = [
+        (f"{market['alias']} · {market['display_name']}", f"{action}:{market['alias']}")
+        for market in markets
+    ]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    if action == "scan":
+        rows.append([("Scan all allowed markets", SCAN_ALL_KEY)])
+    return make_keyboard(rows)
+
+
+def signal_keyboard(markets: list[dict]) -> dict | None:
+    if not markets:
+        return None
+    rows = [
+        [(f"Run setup: {market['alias']}", f"setup:{market['alias']}")]
+        for market in markets[:8]
+    ]
+    rows.append([("Choose a pair for setup", "setup:choose")])
+    return make_keyboard(rows)
+
+
+def format_signal(signal: Signal, market: dict, trend_label: str) -> str:
     return (
-        f"{display_name} — {signal.direction.upper()} setup\n"
-        f"Entry: {signal.entry:.{decimals}f} (confirmed 1m candle close)\n"
-        f"Stop loss: {signal.stop:.{decimals}f}\n"
-        f"Take profit (1:3 R:R): {signal.take_profit:.{decimals}f}\n"
-        f"Analysis: {timeframe} trend / 5m structure / 1m entry\n"
-        f"Confirmation: {signal.reason}\n"
-        "Signal only; no trade was placed. Validate before acting."
+        f"{market['display_name']} — {signal.direction.upper()} setup\n"
+        f"Entry: {format_price(signal.entry, market)} (last completed 5m close)\n"
+        f"Stop: {format_price(signal.stop, market)}\n"
+        f"Target (3R): {format_price(signal.take_profit, market)}\n"
+        f"Planned reward:risk: 3:1 before spread/slippage\n"
+        f"Timeframes: {trend_label} trend → 15m confirmation → 5m entry\n"
+        f"Conditions: {signal.reason}\n"
+        "Signals are not guarantees; no trade was placed."
     )
 
 
 class SignalBot:
-    def __init__(self) -> None:
-        self.candles = defaultdict(lambda: defaultdict(dict))
-        self.last_signal = {}
-        self.client = DerivClient(APP_ID, self.on_candle)
+    def __init__(self, database_path: str | Path | None = None) -> None:
+        self.client = DerivClient(APP_ID, lambda *_: None)
         self.market_catalog: list[dict] | None = None
+        self.db = sqlite3.connect(database_path or DATABASE_PATH)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS setups (
+                id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                alias TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                entry REAL NOT NULL,
+                stop REAL NOT NULL,
+                target REAL NOT NULL,
+                created_at INTEGER NOT NULL,
+                outcome TEXT,
+                realized_r REAL
+            )
+        """)
+        self.db.commit()
 
-    def on_candle(self, symbol: str, granularity: int, candle: Candle) -> None:
-        self.candles[symbol][granularity][candle.epoch] = candle
+    async def send_message(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+        text: str,
+        reply_markup: dict | None = None,
+    ) -> None:
+        payload = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        await self.telegram_request(session, "sendMessage", payload)
 
-    def ordered(self, symbol: str, granularity: int) -> list[Candle]:
-        return [self.candles[symbol][granularity][epoch]
-                for epoch in sorted(self.candles[symbol][granularity])]
+    async def telegram_request(
+        self,
+        session: aiohttp.ClientSession,
+        method: str,
+        payload: dict,
+    ) -> dict:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+        try:
+            async with session.post(url, json=payload) as response:
+                data = await response.json()
+                if response.status >= 400 or not data.get("ok"):
+                    description = data.get("description", "request failed")
+                    raise RuntimeError(f"Telegram {method} failed (HTTP {response.status}): {description}")
+                return data
+        except aiohttp.ClientError as exc:
+            raise RuntimeError(f"Telegram {method} network error: {type(exc).__name__}") from None
 
-    async def load_markets(self) -> list[dict]:
-        if self.market_catalog is not None:
+    async def load_markets(self, refresh: bool = False) -> list[dict]:
+        if self.market_catalog is not None and not refresh:
             return self.market_catalog
         active_symbols = await self.client.get_active_symbols()
         markets = []
@@ -103,22 +173,18 @@ class SignalBot:
                 "alias": alias,
                 "pip": item.get("pip"),
             })
-        self.market_catalog = sorted(
-            markets,
-            key=lambda item: (
-                1 if item["alias"].endswith("s") else 0,
-                2 if item["alias"].startswith("jump") else 1,
-                int(re.search(r"\d+", item["alias"]).group()),
-            ),
-        )
+        self.market_catalog = sorted(markets, key=lambda market: (
+            1 if market["alias"].endswith("s") else 0,
+            1 if market["alias"].startswith("jump") else 0,
+            int(re.search(r"\d+", market["alias"]).group()),
+        ))
         return self.market_catalog
 
     async def resolve_market(self, value: str) -> dict | None:
-        markets = await self.load_markets()
         key = normalize(value)
-        if key in {"v150s", "volatility1501s", "1hz150v"}:
+        if key not in ALLOWED_ALIASES:
             return None
-        for market in markets:
+        for market in await self.load_markets():
             if key in {
                 normalize(market["alias"]),
                 normalize(market["display_name"]),
@@ -127,266 +193,449 @@ class SignalBot:
                 return market
         return None
 
-    async def get_signal(
-        self,
-        market: dict,
-        trend_granularity: int = 900,
-    ) -> tuple[Signal | None, str]:
+    async def get_setup(self, market: dict) -> tuple[Signal | None, str, str]:
+        errors: list[str] = []
         try:
-            trend, structure, entry = await asyncio.gather(
-                self.client.get_candles(market["symbol"], trend_granularity, 240),
-                self.client.get_candles(market["symbol"], 300, 240),
-                self.client.get_candles(market["symbol"], 60, 500),
+            trend_4h, trend_1h, confirmation_15m, entry_5m = await asyncio.gather(
+                self.client.get_candles(market["symbol"], 14400, 240),
+                self.client.get_candles(market["symbol"], 3600, 240),
+                self.client.get_candles(market["symbol"], 900, 240),
+                self.client.get_candles(market["symbol"], 300, 500),
+                return_exceptions=True,
             )
         except Exception as exc:
-            return None, f"Data error: {exc}"
+            return None, "", f"Deriv data request failed: {type(exc).__name__}"
 
-        now = time.time()
-        trend = [c for c in trend if c.epoch + trend_granularity <= now]
-        structure = [c for c in structure if c.epoch + 300 <= now]
-        entry = [c for c in entry if c.epoch + 60 <= now]
-        if len(trend) < 200 or len(structure) < 50 or len(entry) < 30:
-            return None, "Not enough completed candles yet"
-        return analyze(market["symbol"], trend, structure, entry), ""
+        def completed(value: object, duration: int) -> list[Candle]:
+            if isinstance(value, BaseException):
+                errors.append(f"{duration}s data unavailable")
+                return []
+            now = time.time()
+            return [candle for candle in value if candle.epoch + duration <= now]
 
-    async def send_telegram(self, session: aiohttp.ClientSession, chat_id: int, text: str) -> None:
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-        async with session.post(url, json={"chat_id": chat_id, "text": text}) as response:
-            if response.status >= 400:
-                raise RuntimeError(f"Telegram sendMessage returned {response.status}: {await response.text()}")
+        trend_4h = completed(trend_4h, 14400)
+        trend_1h = completed(trend_1h, 3600)
+        confirmation_15m = completed(confirmation_15m, 900)
+        entry_5m = completed(entry_5m, 300)
+        if len(confirmation_15m) < 50 or len(entry_5m) < 30:
+            detail = ", ".join(errors) if errors else "insufficient history"
+            return None, "", f"Not enough completed 15m/5m candles ({detail})"
 
-    async def handle_command(self, session: aiohttp.ClientSession, message: dict) -> None:
+        if len(trend_4h) >= 200:
+            trend_candles, trend_label = trend_4h, "4h"
+        elif len(trend_1h) >= 200:
+            trend_candles, trend_label = trend_1h, "1h"
+        else:
+            detail = ", ".join(errors) if errors else "Deriv returned too little history"
+            return None, "", f"Need 200 completed 4h or 1h candles; {detail}"
+
+        return analyze(
+            market["symbol"],
+            trend_candles,
+            confirmation_15m,
+            entry_5m,
+            trend_label,
+        ), trend_label, ""
+
+    def save_setup(self, chat_id: int, market: dict, signal: Signal) -> int:
+        cursor = self.db.execute(
+            """INSERT INTO setups
+               (chat_id, alias, display_name, direction, entry, stop, target, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                chat_id,
+                market["alias"],
+                market["display_name"],
+                signal.direction,
+                signal.entry,
+                signal.stop,
+                signal.take_profit,
+                int(time.time()),
+            ),
+        )
+        self.db.commit()
+        return int(cursor.lastrowid)
+
+    async def report_setup(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+        market: dict,
+    ) -> None:
+        signal, trend_label, error = await self.get_setup(market)
+        if error:
+            await self.send_message(session, chat_id, f"{market['display_name']}: {error}.")
+            return
+        if signal is None:
+            await self.send_message(
+                session,
+                chat_id,
+                f"{market['display_name']}: no confirmed setup. "
+                f"Checked {trend_label} trend, 15m confirmation, and 5m sweep/MSS/FVG. "
+                "No entry is recommended.",
+            )
+            return
+        setup_id = self.save_setup(chat_id, market, signal)
+        await self.send_message(
+            session,
+            chat_id,
+            format_signal(signal, market, trend_label)
+            + f"\nSetup ID: {setup_id} (record outcome with /result)",
+            make_keyboard([[("Record win/loss", f"result:choose:{setup_id}")]]),
+        )
+
+    async def prompt_market(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+        action: str,
+    ) -> None:
+        try:
+            markets = await self.load_markets()
+        except Exception:
+            await self.send_message(
+                session, chat_id, "Could not load Deriv's active market list. Try again shortly."
+            )
+            return
+        if not markets:
+            await self.send_message(session, chat_id, "Deriv returned no supported markets.")
+            return
+        title = "Choose a pair to scan:" if action == "scan" else "Choose a pair for setup:"
+        await self.send_message(session, chat_id, title, market_keyboard(markets, action))
+
+    async def scan_markets(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+        markets: list[dict],
+    ) -> None:
+        await self.send_message(session, chat_id, f"Scanning {len(markets)} selected market(s)...")
+        semaphore = asyncio.Semaphore(3)
+
+        async def scan_one(market: dict) -> tuple[dict, Signal | None, str, str]:
+            async with semaphore:
+                signal, trend_label, error = await self.get_setup(market)
+            return market, signal, trend_label, error
+
+        results = await asyncio.gather(*(scan_one(market) for market in markets))
+        lines = []
+        found = []
+        for market, signal, trend_label, error in results:
+            if error:
+                lines.append(f"{market['alias']}: data unavailable ({error})")
+            elif signal is None:
+                lines.append(f"{market['alias']}: no setup")
+            else:
+                found.append(market)
+                lines.append(
+                    f"{market['alias']}: {signal.direction.upper()} "
+                    f"entry {format_price(signal.entry, market)}, "
+                    f"SL {format_price(signal.stop, market)}, "
+                    f"TP {format_price(signal.take_profit, market)} (3R)"
+                )
+        text = "Scan complete (4h/1h trend → 15m confirmation → 5m entry):\n" + "\n".join(lines)
+        if len(text) > 3900:
+            text = text[:3850] + "\n…List shortened."
+        if found:
+            await self.send_message(
+                session,
+                chat_id,
+                text + "\n\nSetup found. Choose a pair to refresh the full entry plan.",
+                signal_keyboard(found),
+            )
+        else:
+            await self.send_message(
+                session,
+                chat_id,
+                text + "\n\nWould you like to request a setup for one pair?",
+                make_keyboard([[("Yes — choose pair", "setup:choose"), ("No", "dismiss")]]),
+            )
+
+    def open_setups(self, chat_id: int) -> list[tuple]:
+        return self.db.execute(
+            """SELECT id, alias, direction, entry, stop, target
+               FROM setups WHERE chat_id = ? AND outcome IS NULL
+               ORDER BY created_at DESC LIMIT 8""",
+            (chat_id,),
+        ).fetchall()
+
+    async def show_result_options(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+    ) -> None:
+        setups = self.open_setups(chat_id)
+        if not setups:
+            summary = self.db.execute(
+                """SELECT
+                       SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END),
+                       COALESCE(SUM(realized_r), 0)
+                   FROM setups WHERE chat_id = ? AND outcome IS NOT NULL""",
+                (chat_id,),
+            ).fetchone()
+            wins, losses, net_r = (summary[0] or 0, summary[1] or 0, summary[2] or 0)
+            await self.send_message(
+                session,
+                chat_id,
+                f"No open setups to record.\nResults: {wins} wins, {losses} losses; "
+                f"net {net_r:+.2f}R (based on recorded outcomes).",
+            )
+            return
+        rows = [[(f"#{row[0]} {row[1]} {row[2].upper()}", f"result:choose:{row[0]}")] for row in setups]
+        await self.send_message(
+            session, chat_id, "Which setup outcome do you want to record?", make_keyboard(rows)
+        )
+
+    async def record_result(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+        setup_id: int,
+        outcome: str,
+        exit_price: float | None = None,
+    ) -> None:
+        row = self.db.execute(
+            """SELECT direction, entry, stop, target, outcome
+               FROM setups WHERE id = ? AND chat_id = ?""",
+            (setup_id, chat_id),
+        ).fetchone()
+        if row is None:
+            await self.send_message(session, chat_id, "Setup not found for this chat.")
+            return
+        direction, entry, stop, target, existing = row
+        if existing:
+            await self.send_message(session, chat_id, f"Setup #{setup_id} already has result: {existing}.")
+            return
+        risk = abs(entry - stop)
+        if exit_price is not None and risk > 0:
+            realized_r = ((exit_price - entry) if direction == "buy" else (entry - exit_price)) / risk
+            outcome = "win" if realized_r > 0 else "loss" if realized_r < 0 else "breakeven"
+            basis = f"actual exit {exit_price:g}"
+        else:
+            realized_r = 3.0 if outcome == "win" else -1.0
+            basis = "assumed target hit" if outcome == "win" else "assumed stop hit"
+        self.db.execute(
+            "UPDATE setups SET outcome = ?, realized_r = ? WHERE id = ? AND chat_id = ?",
+            (outcome, realized_r, setup_id, chat_id),
+        )
+        self.db.commit()
+        summary = self.db.execute(
+            """SELECT
+                   SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END),
+                   COALESCE(SUM(realized_r), 0)
+               FROM setups WHERE chat_id = ? AND outcome IS NOT NULL""",
+            (chat_id,),
+        ).fetchone()
+        wins, losses, net_r = (summary[0] or 0, summary[1] or 0, summary[2] or 0)
+        await self.send_message(
+            session,
+            chat_id,
+            f"Recorded setup #{setup_id}: {outcome.upper()} ({realized_r:+.2f}R; {basis}).\n"
+            f"Totals: {wins} wins, {losses} losses; net {net_r:+.2f}R.\n"
+            "Wins/losses selected by button assume the planned TP/SL was reached. "
+            "Use /result win ID EXIT_PRICE or /result loss ID EXIT_PRICE for actual R.",
+        )
+
+    async def handle_command(
+        self,
+        session: aiohttp.ClientSession,
+        message: dict,
+    ) -> None:
         chat_id = message["chat"]["id"]
         parts = (message.get("text") or "").strip().split()
         if not parts:
             return
         command = parts[0].split("@", 1)[0].lower()
         args = parts[1:]
-
         if command in {"/start", "/help"}:
-            await self.send_telegram(session, chat_id, (
-                "Deriv synthetic market signal bot\n"
-                "/signal v75 [15Min] — analyse one market\n"
-                "/scan [15Min] — scan supported Volatility and Jump indices\n"
-                "/markets — list supported markets\n\n"
-                "Analysis uses a trend timeframe, 5m structure, and confirmed 1m entry. "
-                "No-trade means the complete setup was not confirmed."
+            await self.send_message(session, chat_id, (
+                "Deriv synthetic setup bot\n"
+                "/scan — choose a pair or scan all allowed pairs\n"
+                "/setup — choose a pair for a complete 4h/1h → 15m → 5m setup\n"
+                "/result — record win/loss and review R\n"
+                "/markets — list supported pairs\n\n"
+                "Allowed: v50, v75, v10s, v25s, v50s, v75s, v100s, jump50, jump75. "
+                "Removed: v10, v25, v100, v150s, jump10, jump25, jump100."
             ))
             return
-
         if command == "/markets":
-            markets = await self.load_markets()
-            text = "Supported markets (150s excluded):\n" + "\n".join(
-                f"{item['alias']} — {item['display_name']}" for item in markets
+            markets = await self.load_markets(refresh=True)
+            text = "Supported active pairs:\n" + "\n".join(
+                f"{market['alias']} — {market['display_name']}" for market in markets
             )
-            await self.send_telegram(session, chat_id, text or "No supported markets returned by Deriv.")
+            await self.send_message(session, chat_id, text or "No requested pairs are active on Deriv.")
             return
-
-        if command in {"/signal", "/analyze"}:
+        if command == "/scan":
             if not args:
-                await self.send_telegram(
-                    session,
-                    chat_id,
-                    "Usage: /signal v75 [5Min|10Min|15Min|30Min] [risk budget, optional]",
-                )
+                await self.prompt_market(session, chat_id, "scan")
+                return
+            if normalize(args[0]) in {"all", "allpairs", "allmarkets"}:
+                markets = await self.load_markets()
+            else:
+                market = await self.resolve_market(args[0])
+                if not market:
+                    await self.send_message(session, chat_id, (
+                        f"'{args[0]}' is unsupported or inactive. Use /markets. "
+                        "Example: /scan v75"
+                    ))
+                    return
+                markets = [market]
+            await self.scan_markets(session, chat_id, markets)
+            return
+        if command in {"/setup", "/analyze"}:
+            if not args:
+                await self.prompt_market(session, chat_id, "setup")
                 return
             market = await self.resolve_market(args[0])
-            if market is None:
-                await self.send_telegram(session, chat_id, unknown_market_message(args[0]))
+            if not market:
+                await self.send_message(session, chat_id, f"'{args[0]}' is unsupported or inactive. Use /markets.")
                 return
-            trend_granularity, timeframe = parse_timeframe(args[1] if len(args) > 1 else "15Min")
-            signal, error = await self.get_signal(market, trend_granularity)
-            if error:
-                text = f"{market['display_name']}: {error}."
-            elif signal is None:
-                text = (
-                    f"{market['display_name']}: no confirmed setup right now.\n"
-                    f"Checked {timeframe} trend, 5m structure, and 1m sweep + MSS + FVG. "
-                    "No entry is being recommended."
-                )
-            else:
-                text = format_signal(
-                    signal,
-                    market["display_name"],
-                    timeframe,
-                    market_decimals(market),
-                )
-                if len(args) > 2:
-                    try:
-                        risk_budget = float(args[2].removeprefix("$"))
-                        if risk_budget <= 0:
-                            raise ValueError
-                    except ValueError:
-                        await self.send_telegram(
-                            session,
-                            chat_id,
-                            "Risk budget must be positive, e.g. /signal jump50 5Min 5",
-                        )
-                        return
-                    text += (
-                        f"\nRisk budget requested: ${risk_budget:g}. "
-                        "Position size is not calculated; confirm Deriv's contract value before trading."
-                    )
-            await self.send_telegram(session, chat_id, text)
+            await self.report_setup(session, chat_id, market)
             return
-
-        if command == "/scan":
-            trend_granularity, timeframe = parse_timeframe(args[0] if args else "15Min")
-            try:
-                markets = await self.load_markets()
-            except Exception as exc:
-                await self.send_telegram(session, chat_id, f"Could not load Deriv's active markets: {exc}")
+        if command == "/result":
+            if len(args) == 3 and args[0].lower() in {"win", "loss"}:
+                try:
+                    await self.record_result(session, chat_id, int(args[1]), args[0].lower(), float(args[2]))
+                except ValueError:
+                    await self.send_message(session, chat_id, "Usage: /result win|loss SETUP_ID EXIT_PRICE")
                 return
-            semaphore = asyncio.Semaphore(3)
+            if len(args) == 2 and args[0].lower() in {"win", "loss"}:
+                try:
+                    await self.record_result(session, chat_id, int(args[1]), args[0].lower())
+                except ValueError:
+                    await self.send_message(session, chat_id, "Usage: /result win|loss SETUP_ID")
+                return
+            await self.show_result_options(session, chat_id)
+            return
+        await self.send_message(session, chat_id, "Unknown command. Send /help for commands.")
 
-            async def scan_market(market: dict) -> str:
-                async with semaphore:
-                    signal, error = await self.get_signal(market, trend_granularity)
-                if error:
-                    return f"{market['display_name']}: {error}"
-                if signal is None:
-                    return f"{market['display_name']}: no trade"
-                return (
-                    f"{market['display_name']}: {signal.direction.upper()} "
-                    f"entry {signal.entry:.{market_decimals(market)}f} | "
-                    f"SL {signal.stop:.{market_decimals(market)}f} | "
-                    f"TP {signal.take_profit:.{market_decimals(market)}f}"
-                )
-
-            results = await asyncio.gather(*(scan_market(market) for market in markets))
-            await self.send_telegram(
+    async def handle_callback(
+        self,
+        session: aiohttp.ClientSession,
+        callback: dict,
+    ) -> None:
+        callback_id = callback["id"]
+        data = callback.get("data", "")
+        message = callback.get("message", {})
+        chat_id = message.get("chat", {}).get("id")
+        if chat_id is None:
+            await self.telegram_request(session, "answerCallbackQuery", {"callback_query_id": callback_id})
+            return
+        await self.telegram_request(session, "answerCallbackQuery", {"callback_query_id": callback_id})
+        if data == "dismiss":
+            await self.send_message(session, chat_id, "Okay. Use /scan or /setup any time.")
+            return
+        if data == "setup:choose":
+            await self.prompt_market(session, chat_id, "setup")
+            return
+        if data == SCAN_ALL_KEY:
+            await self.scan_markets(session, chat_id, await self.load_markets())
+            return
+        if data.startswith("scan:"):
+            market = await self.resolve_market(data.split(":", 1)[1])
+            if market:
+                await self.scan_markets(session, chat_id, [market])
+            else:
+                await self.send_message(session, chat_id, "That pair is unavailable now. Use /markets.")
+            return
+        if data.startswith("setup:"):
+            market = await self.resolve_market(data.split(":", 1)[1])
+            if market:
+                await self.report_setup(session, chat_id, market)
+            else:
+                await self.send_message(session, chat_id, "That pair is unavailable now. Use /markets.")
+            return
+        if data.startswith("result:choose:"):
+            setup_id = int(data.rsplit(":", 1)[1])
+            await self.send_message(
                 session,
                 chat_id,
-                f"Scan ({timeframe} trend / 5m structure / 1m entry)\n" + "\n".join(results),
+                f"Record setup #{setup_id}. Did it reach the planned target or stop?",
+                make_keyboard([[
+                    ("Win (TP hit)", f"result:win:{setup_id}"),
+                    ("Loss (SL hit)", f"result:loss:{setup_id}"),
+                ]]),
             )
             return
+        if data.startswith("result:"):
+            _, outcome, setup_text = data.split(":", 2)
+            if outcome in {"win", "loss"}:
+                await self.record_result(session, chat_id, int(setup_text), outcome)
 
-        if command.startswith("/"):
-            shorthand = await self.resolve_market(command[1:])
-            if shorthand:
-                trend_granularity, timeframe = parse_timeframe(args[0] if args else "15Min")
-                signal, error = await self.get_signal(shorthand, trend_granularity)
-                if error:
-                    text = f"{shorthand['display_name']}: {error}."
-                elif signal is None:
-                    text = f"{shorthand['display_name']}: no confirmed setup right now."
-                else:
-                    text = format_signal(
-                        signal,
-                        shorthand["display_name"],
-                        timeframe,
-                        market_decimals(shorthand),
-                    )
-                await self.send_telegram(session, chat_id, text)
-                return
-        await self.send_telegram(session, chat_id, "Unknown command. Send /help to see available commands.")
+    async def configure_commands(self, session: aiohttp.ClientSession) -> None:
+        await self.telegram_request(session, "setMyCommands", {
+            "commands": [
+                {"command": "start", "description": "Start and show bot help"},
+                {"command": "scan", "description": "Choose a market or scan all allowed pairs"},
+                {"command": "setup", "description": "Get a full setup for one market"},
+                {"command": "result", "description": "Record an outcome and view R results"},
+                {"command": "markets", "description": "List active supported pairs"},
+            ]
+        })
 
     async def poll_telegram(self) -> None:
         if not TELEGRAM_BOT_TOKEN:
-            print("Telegram commands disabled: set TELEGRAM_BOT_TOKEN in .env")
-            return
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+            raise RuntimeError("Set TELEGRAM_BOT_TOKEN in .env before starting the bot.")
         timeout = aiohttp.ClientTimeout(total=35)
         offset = None
+        failures = 0
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            try:
+                await self.configure_commands(session)
+                print("Telegram connected; polling for commands and button taps.")
+            except RuntimeError as exc:
+                print(f"Telegram startup failed: {exc}")
+                return
+
             while True:
+                payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
+                if offset is not None:
+                    payload["offset"] = offset
                 try:
-                    payload = {"timeout": 25, "allowed_updates": ["message"]}
-                    if offset is not None:
-                        payload["offset"] = offset
-                    async with session.post(url, json=payload) as response:
-                        if response.status == 401:
-                            print("Telegram rejected the bot token (HTTP 401). Replace TELEGRAM_BOT_TOKEN in .env.")
-                            return
-                        if response.status >= 400:
-                            error_body = await response.text()
-                            raise RuntimeError(
-                                f"Telegram getUpdates returned HTTP {response.status}: {error_body}"
-                            )
-                        data = await response.json()
-                    if not data.get("ok"):
-                        raise RuntimeError(f"Telegram getUpdates failed: {data}")
+                    data = await self.telegram_request(session, "getUpdates", payload)
+                    failures = 0
                     for update in data.get("result", []):
                         offset = update["update_id"] + 1
-                        message = update.get("message")
-                        if message and message.get("text", "").startswith("/"):
-                            try:
-                                await self.handle_command(session, message)
-                            except Exception as exc:
-                                print(f"Telegram command failed: {exc}")
-                                await self.send_telegram(
-                                    session,
-                                    message["chat"]["id"],
-                                    f"Command failed: {exc}",
+                        try:
+                            if "message" in update:
+                                await self.handle_command(session, update["message"])
+                            elif "callback_query" in update:
+                                await self.handle_callback(session, update["callback_query"])
+                        except Exception as exc:
+                            print(f"Telegram update handler error: {type(exc).__name__}: {exc}")
+                            chat_id = update.get("message", {}).get("chat", {}).get("id")
+                            if chat_id:
+                                await self.send_message(
+                                    session, chat_id, "Sorry, that request failed. Check Deriv data connection and try again."
                                 )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    failures += 1
                     print(f"Telegram polling error: {exc}")
-                    await asyncio.sleep(5)
-
-    async def analyse_loop(self) -> None:
-        while True:
-            await asyncio.sleep(ANALYSIS_INTERVAL)
-            now = time.time()
-            for symbol in WATCH_SYMBOLS:
-                signal = analyze(
-                    symbol,
-                    self.ordered(symbol, 900),
-                    self.ordered(symbol, 300),
-                    self.ordered(symbol, 60),
-                )
-                if signal is None:
-                    continue
-                key = (symbol, signal.direction)
-                if now - self.last_signal.get(key, 0) < SIGNAL_COOLDOWN_SECONDS:
-                    continue
-                self.last_signal[key] = now
-                if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-                    async with aiohttp.ClientSession() as session:
-                        await self.send_telegram(
-                            session,
-                            int(TELEGRAM_CHAT_ID),
-                            format_signal(signal, symbol, "15m"),
-                        )
+                    if "HTTP 401" in str(exc):
+                        print("Check the saved TELEGRAM_BOT_TOKEN in .env; stopping command polling.")
+                        return
+                    if "HTTP 409" in str(exc):
+                        print("Another process is polling this bot token. Stop duplicate bot.py/main.py processes.")
+                    await asyncio.sleep(min(2 ** min(failures, 5), 30))
 
     async def run(self) -> None:
-        print(f"Starting Deriv SMC signal bot; background watch: {', '.join(WATCH_SYMBOLS)}")
-        print(f"Analysis interval: {ANALYSIS_INTERVAL:g}s")
-        tasks = [
-            asyncio.create_task(self.poll_telegram()),
-            asyncio.create_task(self.analyse_loop()),
-        ]
-        for symbol in WATCH_SYMBOLS:
-            for granularity in TIMEFRAMES:
-                tasks.append(asyncio.create_task(self.subscribe_loop(symbol, granularity)))
-        await asyncio.gather(*tasks)
-
-    async def subscribe_loop(self, symbol: str, granularity: int) -> None:
-        while True:
-            try:
-                await self.client.subscribe(symbol, granularity)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                print(f"Deriv stream {symbol}/{granularity}s disconnected: {exc}")
-                await asyncio.sleep(5)
+        if not TELEGRAM_BOT_TOKEN:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is empty; set it in .env.")
+        print("Starting Deriv setup bot.")
+        await self.poll_telegram()
 
 
-def parse_timeframe(value: str) -> tuple[int, str]:
-    key = normalize(value)
-    if key not in REQUEST_TIMEFRAMES:
-        raise ValueError("Timeframe must be 5Min, 10Min, 15Min, or 30Min")
-    seconds = REQUEST_TIMEFRAMES[key]
-    return seconds, f"{seconds // 60}m"
-
-
-def unknown_market_message(value: str) -> str:
-    key = normalize(value)
-    if key in {"v150s", "volatility1501s", "1hz150v"}:
-        return "Volatility 150 (1s) is not supported and has been excluded. Use /markets to see available indices."
-    return f"Unknown or unavailable market '{value}'. Use /markets to see Deriv's supported indices."
+def main() -> None:
+    bot = SignalBot()
+    try:
+        asyncio.run(bot.run())
+    finally:
+        bot.db.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(SignalBot().run())
+    main()
