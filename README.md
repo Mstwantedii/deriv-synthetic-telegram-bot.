@@ -36,7 +36,11 @@ python main.py
 
 Set `TELEGRAM_BOT_TOKEN` in the ignored `.env` file. `DERIV_APP_ID` may be left blank; the client uses its configured default. Do not put Telegram or Deriv account tokens in source files or commit them.
 
+The market menu is built from the local allowlist, so it remains available when Deriv's optional active-symbol request is down. Live setup generation still requires fresh candles from Deriv; the WebSocket client tries both supported Deriv endpoints and reports the connection failure instead of claiming there is no setup. You can send `V75` as plain text, or use `/setup` and choose the pair.
+
 Keep one process polling a Telegram bot token. Stop any previous `bot.py`/`main.py` process before starting the current `main.py`; Telegram returns HTTP 409 if another process is already polling.
+
+Codespaces can stop or suspend when idle; no Python change can guarantee commands work while the Codespace is stopped or the network/Deriv is unavailable. For genuine 24/7 availability, run this bot on an always-on server or container host and configure restart-on-failure. Do not run duplicate instances with the same Telegram token.
 
 ## Backtest and tests
 

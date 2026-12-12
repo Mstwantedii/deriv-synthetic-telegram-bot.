@@ -27,6 +27,14 @@ ALLOWED_ALIASES = {
     "v50s", "v75s",
     "jump50", "jump75",
 }
+FALLBACK_MARKETS = [
+    {"alias": "v50", "symbol": "R_50", "display_name": "Volatility 50 Index", "pip": 0.01},
+    {"alias": "v75", "symbol": "R_75", "display_name": "Volatility 75 Index", "pip": 0.01},
+    {"alias": "v50s", "symbol": "1HZ50V", "display_name": "Volatility 50 (1s) Index", "pip": 0.01},
+    {"alias": "v75s", "symbol": "1HZ75V", "display_name": "Volatility 75 (1s) Index", "pip": 0.01},
+    {"alias": "jump50", "symbol": "JD50", "display_name": "Jump 50 Index", "pip": 0.01},
+    {"alias": "jump75", "symbol": "JD75", "display_name": "Jump 75 Index", "pip": 0.01},
+]
 SCAN_ALL_KEY = "scan:all"
 
 
@@ -163,7 +171,11 @@ def format_signal(signal: Signal, market: dict, trend_label: str) -> str:
 class SignalBot:
     def __init__(self, database_path: str | Path | None = None) -> None:
         self.client = DerivClient(APP_ID, lambda *_: None)
+        self.data_semaphore = asyncio.Semaphore(4)
+        self.update_tasks: set[asyncio.Task] = set()
         self.market_catalog: list[dict] | None = None
+        self.market_catalog_is_fallback = False
+        self.market_catalog_error: str | None = None
         self.db = sqlite3.connect(database_path or DATABASE_PATH)
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS setups (
@@ -232,27 +244,11 @@ class SignalBot:
     async def load_markets(self, refresh: bool = False) -> list[dict]:
         if self.market_catalog is not None and not refresh:
             return self.market_catalog
-        active_symbols = await self.client.get_active_symbols()
-        markets = []
-        seen_symbols = set()
-        for item in active_symbols:
-            display_name = str(item.get("display_name", ""))
-            symbol = str(item.get("symbol", ""))
-            alias = market_alias(display_name)
-            if not alias or not symbol or symbol in seen_symbols:
-                continue
-            seen_symbols.add(symbol)
-            markets.append({
-                "symbol": symbol,
-                "display_name": display_name,
-                "alias": alias,
-                "pip": item.get("pip"),
-            })
-        self.market_catalog = sorted(markets, key=lambda market: (
-            1 if market["alias"].endswith("s") else 0,
-            1 if market["alias"].startswith("jump") else 0,
-            int(re.search(r"\d+", market["alias"]).group()),
-        ))
+        # Keep command menus independent from Deriv's optional active-symbol endpoint.
+        # Candle requests below still validate availability before any setup is issued.
+        self.market_catalog = [market.copy() for market in FALLBACK_MARKETS]
+        self.market_catalog_is_fallback = True
+        self.market_catalog_error = "Using configured supported-pair mappings"
         return self.market_catalog
 
     async def resolve_market(self, value: str) -> dict | None:
@@ -270,22 +266,27 @@ class SignalBot:
 
     async def get_setup(self, market: dict) -> tuple[Signal | None, str, str]:
         errors: list[str] = []
+        async def fetch(granularity: int, count: int) -> list[Candle]:
+            async with self.data_semaphore:
+                return await self.client.get_candles(market["symbol"], granularity, count)
+
         try:
             trend_4h, trend_1h, confirmation_15m, entry_5m = await asyncio.gather(
-                self.client.get_candles(market["symbol"], 14400, 240),
-                self.client.get_candles(market["symbol"], 3600, 240),
-                self.client.get_candles(market["symbol"], 900, 240),
-                self.client.get_candles(market["symbol"], 300, 500),
+                fetch(14400, 240),
+                fetch(3600, 240),
+                fetch(900, 240),
+                fetch(300, 500),
                 return_exceptions=True,
             )
         except Exception as exc:
             return None, "", f"Deriv data request failed: {type(exc).__name__}"
 
+        now = time.time()
+
         def completed(value: object, duration: int) -> list[Candle]:
             if isinstance(value, BaseException):
-                errors.append(f"{duration}s data unavailable")
+                errors.append(f"{duration}s data unavailable ({type(value).__name__}: {value})")
                 return []
-            now = time.time()
             return [candle for candle in value if candle.epoch + duration <= now]
 
         trend_4h = completed(trend_4h, 14400)
@@ -299,6 +300,9 @@ class SignalBot:
         for candles, interval, minimum, label in validation:
             issue = history_error(candles, interval, minimum, now)
             if issue:
+                details = "; ".join(errors)
+                if details:
+                    issue = f"{issue}; {details}"
                 return None, "", f"Unreliable {label} data: {issue}"
 
         valid_4h = history_error(trend_4h, 14400, 200, now) is None
@@ -406,14 +410,15 @@ class SignalBot:
         try:
             markets = await self.load_markets()
         except Exception:
-            await self.send_message(
-                session, chat_id, "Could not load Deriv's active market list. Try again shortly."
-            )
-            return
+            markets = [market.copy() for market in FALLBACK_MARKETS]
         if not markets:
             await self.send_message(session, chat_id, "Deriv returned no supported markets.")
             return
         title = "Choose a pair to scan:" if action == "scan" else "Choose a pair for setup:"
+        if self.market_catalog_is_fallback:
+            title += (
+                "\nShowing configured pairs. Deriv candle availability is checked during each scan."
+            )
         await self.send_message(session, chat_id, title, market_keyboard(markets, action))
 
     async def scan_markets(
@@ -600,16 +605,22 @@ class SignalBot:
                 "/scan — choose a pair or scan all allowed pairs\n"
                 "/setup — choose a pair for a complete 4h/1h → 15m → 5m setup\n"
                 "/result — record win/loss and review R\n"
-                "/markets — list supported pairs\n\n"
+                "/markets — list supported pairs\n"
+                "You can also send a pair name like V75 directly.\n\n"
                 "Allowed: v50, v75, v50s, v75s, jump50, jump75. "
                 "Removed: v10, v25, v100, v10s, v25s, v100s, v150s, jump10, jump25, jump100."
             ))
             return
         if command == "/markets":
             markets = await self.load_markets(refresh=True)
-            text = "Supported active pairs:\n" + "\n".join(
+            text = "Configured supported pairs:\n" + "\n".join(
                 f"{market['alias']} — {market['display_name']}" for market in markets
             )
+            if self.market_catalog_is_fallback:
+                text += (
+                    "\n\nThese are configured symbol mappings, not a live availability guarantee. "
+                    "A setup is only generated if Deriv returns valid, fresh candle data."
+                )
             await self.send_message(session, chat_id, text or "No requested pairs are active on Deriv.")
             return
         if command == "/scan":
@@ -654,6 +665,12 @@ class SignalBot:
                 return
             await self.show_result_options(session, chat_id)
             return
+        alias_input = args[0] if command.startswith("/") and args else command.lstrip("/")
+        if normalize(alias_input) in ALLOWED_ALIASES:
+            market = await self.resolve_market(alias_input)
+            if market is not None:
+                await self.report_setup(session, chat_id, market)
+                return
         await self.send_message(session, chat_id, "Unknown command. Send /help for commands.")
 
     async def handle_callback(
@@ -743,18 +760,13 @@ class SignalBot:
                     failures = 0
                     for update in data.get("result", []):
                         offset = update["update_id"] + 1
-                        try:
-                            if "message" in update:
-                                await self.handle_command(session, update["message"])
-                            elif "callback_query" in update:
-                                await self.handle_callback(session, update["callback_query"])
-                        except Exception as exc:
-                            print(f"Telegram update handler error: {type(exc).__name__}: {exc}")
-                            chat_id = update.get("message", {}).get("chat", {}).get("id")
-                            if chat_id:
-                                await self.send_message(
-                                    session, chat_id, "Sorry, that request failed. Check Deriv data connection and try again."
-                                )
+                        if "message" in update:
+                            message = update["message"]
+                            text = (message.get("text") or "").strip()
+                            if text.startswith("/") or normalize(text) in ALLOWED_ALIASES:
+                                self.schedule_update(session, update)
+                        elif "callback_query" in update:
+                            self.schedule_update(session, update)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -765,7 +777,40 @@ class SignalBot:
                         return
                     if "HTTP 409" in str(exc):
                         print("Another process is polling this bot token. Stop duplicate bot.py/main.py processes.")
+                        return
                     await asyncio.sleep(min(2 ** min(failures, 5), 30))
+
+    def schedule_update(self, session: aiohttp.ClientSession, update: dict) -> None:
+        task = asyncio.create_task(self.process_update(session, update))
+        self.update_tasks.add(task)
+        task.add_done_callback(self.update_tasks.discard)
+
+    async def process_update(self, session: aiohttp.ClientSession, update: dict) -> None:
+        message = update.get("message")
+        callback = update.get("callback_query")
+        chat_id = (
+            message.get("chat", {}).get("id") if message
+            else callback.get("message", {}).get("chat", {}).get("id") if callback
+            else None
+        )
+        try:
+            if message:
+                await self.handle_command(session, message)
+            elif callback:
+                await self.handle_callback(session, callback)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Telegram update handler error: {type(exc).__name__}: {exc}")
+            if chat_id:
+                try:
+                    await self.send_message(
+                        session,
+                        chat_id,
+                        f"Request failed: {type(exc).__name__}. Check Deriv connectivity and try again.",
+                    )
+                except Exception as send_exc:
+                    print(f"Could not send command error response: {type(send_exc).__name__}")
 
     async def run(self) -> None:
         if not TELEGRAM_BOT_TOKEN:

@@ -8,37 +8,63 @@ from strategy import Candle
 
 
 class DerivClient:
+    ENDPOINTS = (
+        "wss://ws.derivws.com/websockets/v3",
+        "wss://ws.binaryws.com/websockets/v3",
+    )
+
     def __init__(self, app_id: str, on_candle: Callable[[str, int, Candle], None]):
         self.app_id = app_id
         self.on_candle = on_candle
         self._counter = 0
 
+    async def connect(self):
+        failures = []
+        for endpoint in self.ENDPOINTS:
+            try:
+                return await websockets.connect(
+                    f"{endpoint}?app_id={self.app_id}",
+                    open_timeout=6,
+                    close_timeout=5,
+                    ping_interval=20,
+                    ping_timeout=20,
+                )
+            except (OSError, websockets.WebSocketException, asyncio.TimeoutError) as exc:
+                status = getattr(exc, "status_code", None)
+                detail = f"HTTP {status}" if status else type(exc).__name__
+                failures.append(f"{endpoint.split('/')[2]}: {detail}")
+        raise RuntimeError("Deriv endpoints unavailable (" + "; ".join(failures) + ")")
+
+    async def receive_response(self, websocket, request_id: int) -> dict:
+        while True:
+            raw = await asyncio.wait_for(websocket.recv(), timeout=10)
+            message = json.loads(raw)
+            if message.get("req_id") != request_id:
+                continue
+            if "error" in message:
+                error = message["error"]
+                raise RuntimeError(
+                    f"Deriv API error {error.get('code', 'unknown')}: "
+                    f"{error.get('message', 'request failed')}"
+                )
+            return message
+
     async def get_active_symbols(self) -> list[dict]:
-        async with websockets.connect(
-            f"wss://ws.derivws.com/websockets/v3?app_id={self.app_id}",
-            ping_interval=20,
-            ping_timeout=20,
-        ) as websocket:
+        websocket = await self.connect()
+        async with websocket:
             request_id = self._next_id()
             await websocket.send(json.dumps({
                 "active_symbols": "brief",
                 "product_type": "basic",
                 "req_id": request_id,
             }))
-            while True:
-                message = json.loads(await websocket.recv())
-                if message.get("req_id") == request_id:
-                    if "error" in message:
-                        raise RuntimeError(message["error"]["message"])
-                    return message.get("active_symbols", [])
+            message = await self.receive_response(websocket, request_id)
+            return message.get("active_symbols", [])
 
     async def get_candles(self, symbol: str, granularity: int, count: int = 500) -> list[Candle]:
         candles = []
-        async with websockets.connect(
-            f"wss://ws.derivws.com/websockets/v3?app_id={self.app_id}",
-            ping_interval=20,
-            ping_timeout=20,
-        ) as websocket:
+        websocket = await self.connect()
+        async with websocket:
             request_id = self._next_id()
             await websocket.send(json.dumps({
                 "ticks_history": symbol,
@@ -49,27 +75,19 @@ class DerivClient:
                 "end": "latest",
                 "req_id": request_id,
             }))
-            while True:
-                message = json.loads(await websocket.recv())
-                if message.get("req_id") == request_id:
-                    if "error" in message:
-                        raise RuntimeError(message["error"]["message"])
-                    for item in message["candles"]:
-                        candles.append(Candle(
-                            epoch=int(item["epoch"]),
-                            open=float(item["open"]),
-                            high=float(item["high"]),
-                            low=float(item["low"]),
-                            close=float(item["close"]),
-                        ))
-                    return candles
+            message = await self.receive_response(websocket, request_id)
+            for item in message["candles"]:
+                candles.append(Candle(
+                    epoch=int(item["epoch"]),
+                    open=float(item["open"]),
+                    high=float(item["high"]),
+                    low=float(item["low"]),
+                    close=float(item["close"]),
+                ))
+            return candles
 
     async def subscribe(self, symbol: str, granularity: int) -> None:
-        websocket = await websockets.connect(
-            f"wss://ws.derivws.com/websockets/v3?app_id={self.app_id}",
-            ping_interval=20,
-            ping_timeout=20,
-        )
+        websocket = await self.connect()
         async with websocket:
             await websocket.send(json.dumps({
                 "ticks_history": symbol,

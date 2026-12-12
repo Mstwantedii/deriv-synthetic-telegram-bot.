@@ -4,6 +4,7 @@ import pytest
 
 from main import (
     ALLOWED_ALIASES,
+    FALLBACK_MARKETS,
     history_error,
     market_alias,
     market_decimals,
@@ -12,6 +13,7 @@ from main import (
 )
 from main import SignalBot
 from backtest import exit_for_candle
+from deriv_client import DerivClient
 from performance import summarize_r
 from strategy import Candle, Signal, analyze, recent_fvg_after, recent_structure_shift, recent_sweep
 
@@ -301,6 +303,60 @@ def test_scan_command_prompts_for_pair_or_scan_all(tmp_path) -> None:
     bot.db.close()
 
 
+def test_market_menu_uses_local_allowlist_without_deriv_symbol_lookup(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "offline-markets.sqlite3")
+
+    async def fail_if_called():
+        raise AssertionError("market menu must not depend on Deriv active-symbol endpoint")
+
+    bot.client.get_active_symbols = fail_if_called
+    markets = asyncio.run(bot.load_markets(refresh=True))
+
+    assert [market["alias"] for market in markets] == [
+        "v50", "v75", "v50s", "v75s", "jump50", "jump75"
+    ]
+    assert bot.market_catalog_is_fallback
+    bot.db.close()
+
+
+def test_deriv_client_tries_secondary_websocket_endpoint(monkeypatch) -> None:
+    calls = []
+    sentinel = object()
+
+    async def connect(url, **_kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise OSError("primary endpoint unavailable")
+        return sentinel
+
+    monkeypatch.setattr("deriv_client.websockets.connect", connect)
+    client = DerivClient("123", lambda *_: None)
+
+    connected = asyncio.run(client.connect())
+
+    assert connected is sentinel
+    assert len(calls) == 2
+    assert "ws.derivws.com" in calls[0]
+    assert "ws.binaryws.com" in calls[1]
+
+
+def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "deriv-errors.sqlite3")
+
+    async def fail_get_candles(*_args):
+        raise RuntimeError("Deriv endpoints unavailable (HTTP 520)")
+
+    bot.client.get_candles = fail_get_candles
+    market = FALLBACK_MARKETS[0].copy()
+
+    signal, trend, error = asyncio.run(bot.get_setup(market))
+
+    assert signal is None
+    assert trend == ""
+    assert "Deriv endpoints unavailable" in error
+    bot.db.close()
+
+
 def test_setup_command_prompts_for_pair_without_timeframe_request(tmp_path) -> None:
     bot = SignalBot(tmp_path / "setup.sqlite3")
     bot.market_catalog = [
@@ -316,4 +372,19 @@ def test_setup_command_prompts_for_pair_without_timeframe_request(tmp_path) -> N
 
     assert "Choose a pair for setup" in sent[0][0]
     assert sent[0][1]["inline_keyboard"][0][0]["callback_data"] == "setup:jump50"
+    bot.db.close()
+
+
+def test_plain_pair_name_is_accepted_as_setup_request(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "plain-pair.sqlite3")
+    bot.market_catalog = [market.copy() for market in FALLBACK_MARKETS]
+    sent = []
+
+    async def report(_session, _chat_id, market):
+        sent.append(market["alias"])
+
+    bot.report_setup = report
+    asyncio.run(bot.handle_command(None, {"chat": {"id": 7}, "text": "V75"}))
+
+    assert sent == ["v75"]
     bot.db.close()
