@@ -1,6 +1,13 @@
 import asyncio
 
-from main import ALLOWED_ALIASES, market_alias, market_decimals, normalize, snap_signal_to_market
+from main import (
+    ALLOWED_ALIASES,
+    history_error,
+    market_alias,
+    market_decimals,
+    normalize,
+    snap_signal_to_market,
+)
 from main import SignalBot
 from strategy import Candle, Signal, analyze, recent_fvg_after, recent_structure_shift, recent_sweep
 
@@ -97,6 +104,18 @@ def test_bearish_setup_uses_1h_trend_15m_confirmation_and_5m_entry() -> None:
     assert abs((signal.entry - signal.take_profit) / (signal.stop - signal.entry) - 3) < 1e-9
 
 
+def test_opposing_secondary_trend_blocks_setup() -> None:
+    signal = analyze(
+        "1HZ75V",
+        rising_candles(220),
+        bullish_confirmation(),
+        bullish_entry_setup(),
+        "4h",
+        falling_candles(220),
+    )
+    assert signal is None
+
+
 def test_5m_confirmation_can_follow_a_liquidity_sweep() -> None:
     candles = bullish_entry_setup()
     sweep = recent_sweep(candles, "buy")
@@ -145,6 +164,16 @@ def test_price_tick_rounding_preserves_at_least_three_to_one_rr() -> None:
     assert sell.entry == 100.0
     assert sell.stop == 101.1
     assert (sell.entry - sell.take_profit) / (sell.stop - sell.entry) >= 3
+
+
+def test_history_validation_rejects_stale_or_gapped_candles() -> None:
+    fresh = [Candle(epoch, 10, 11, 9, 10) for epoch in (820, 880, 940)]
+    stale = [Candle(epoch, 10, 11, 9, 10) for epoch in (640, 700, 760)]
+    gapped = [Candle(epoch, 10, 11, 9, 10) for epoch in (820, 880, 1000)]
+
+    assert history_error(fresh, interval=60, minimum=3, now=1000) is None
+    assert history_error(stale, interval=60, minimum=3, now=1000) == "latest completed candle is stale"
+    assert history_error(gapped, interval=60, minimum=3, now=1000) == "gap in recent candle history"
 
 
 

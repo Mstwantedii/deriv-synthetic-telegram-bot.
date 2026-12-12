@@ -129,6 +129,7 @@ def analyze(
     confirmation_15m: Sequence[Candle],
     entry_5m: Sequence[Candle],
     trend_label: str = "4h",
+    secondary_trend_candles: Optional[Sequence[Candle]] = None,
 ) -> Optional[Signal]:
     if len(trend_candles) < 200 or len(confirmation_15m) < 50 or len(entry_5m) < 30:
         return None
@@ -144,9 +145,24 @@ def analyze(
     if None in (trend_ema50, trend_ema200, confirm_ema50, momentum, volatility):
         return None
 
-    entry = entry_5m[-1].close
     trend_up = trend_ema50 > trend_ema200 and trend_closes[-1] > trend_ema50
     trend_down = trend_ema50 < trend_ema200 and trend_closes[-1] < trend_ema50
+    if secondary_trend_candles is not None:
+        secondary_closes = [candle.close for candle in secondary_trend_candles]
+        secondary_ema50 = ema(secondary_closes, 50)
+        secondary_ema200 = ema(secondary_closes, 200)
+        if secondary_ema50 is None or secondary_ema200 is None:
+            return None
+        trend_up = (
+            trend_up
+            and secondary_ema50 > secondary_ema200
+            and secondary_closes[-1] > secondary_ema50
+        )
+        trend_down = (
+            trend_down
+            and secondary_ema50 < secondary_ema200
+            and secondary_closes[-1] < secondary_ema50
+        )
     confirmed_up = confirmation_closes[-1] > confirm_ema50 and has_structure_shift(
         confirmation_15m, "buy", lookback=5
     )

@@ -63,7 +63,15 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
             trend, trend_label = history_1h[-240:], "1h"
         else:
             continue
-        signal = analyze(symbol, trend, history_15m[-240:], history_5m, trend_label)
+        secondary_trend = history_1h[-240:] if trend_label == "4h" and len(history_1h) >= 200 else None
+        signal = analyze(
+            symbol,
+            trend,
+            history_15m[-240:],
+            history_5m,
+            trend_label,
+            secondary_trend,
+        )
         if signal:
             active = {
                 "direction": signal.direction,

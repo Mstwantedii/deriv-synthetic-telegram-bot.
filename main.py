@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import re
 import sqlite3
@@ -59,6 +60,36 @@ def market_decimals(market: dict) -> int:
 
 def format_price(value: float, market: dict) -> str:
     return f"{value:.{market_decimals(market)}f}"
+
+
+def history_error(
+    candles: list[Candle],
+    interval: int,
+    minimum: int,
+    now: float,
+) -> str | None:
+    if len(candles) < minimum:
+        return f"only {len(candles)} completed candles; need {minimum}"
+    for candle in candles:
+        values = (candle.open, candle.high, candle.low, candle.close)
+        if not all(math.isfinite(value) for value in values):
+            return "non-finite candle price"
+        if candle.high < max(candle.open, candle.close) or candle.low > min(candle.open, candle.close):
+            return "invalid candle OHLC values"
+    if any(right.epoch <= left.epoch for left, right in zip(candles, candles[1:])):
+        return "candle timestamps are unordered or duplicated"
+    recent = candles[-20:]
+    if any(
+        right.epoch - left.epoch > interval * 1.5
+        for left, right in zip(recent, recent[1:])
+    ):
+        return "gap in recent candle history"
+    last_closed_at = candles[-1].epoch + interval
+    if last_closed_at > now:
+        return "latest candle is not complete"
+    if now - last_closed_at > interval * 2:
+        return "latest completed candle is stale"
+    return None
 
 
 def snap_signal_to_market(signal: Signal, market: dict) -> Signal:
@@ -241,17 +272,29 @@ class SignalBot:
         trend_1h = completed(trend_1h, 3600)
         confirmation_15m = completed(confirmation_15m, 900)
         entry_5m = completed(entry_5m, 300)
-        if len(confirmation_15m) < 50 or len(entry_5m) < 30:
-            detail = ", ".join(errors) if errors else "insufficient history"
-            return None, "", f"Not enough completed 15m/5m candles ({detail})"
+        validation = (
+            (confirmation_15m, 900, 50, "15m"),
+            (entry_5m, 300, 30, "5m"),
+        )
+        for candles, interval, minimum, label in validation:
+            issue = history_error(candles, interval, minimum, now)
+            if issue:
+                return None, "", f"Unreliable {label} data: {issue}"
 
-        if len(trend_4h) >= 200:
+        valid_4h = history_error(trend_4h, 14400, 200, now) is None
+        valid_1h = history_error(trend_1h, 3600, 200, now) is None
+        if valid_4h:
             trend_candles, trend_label = trend_4h, "4h"
-        elif len(trend_1h) >= 200:
+            secondary_trend = trend_1h if valid_1h else None
+        elif valid_1h:
             trend_candles, trend_label = trend_1h, "1h"
+            secondary_trend = None
         else:
-            detail = ", ".join(errors) if errors else "Deriv returned too little history"
-            return None, "", f"Need 200 completed 4h or 1h candles; {detail}"
+            details = []
+            if errors:
+                details.extend(errors)
+            details.append("need 200 fresh, consecutive completed candles on 4h or 1h")
+            return None, "", "Unreliable trend data: " + "; ".join(details)
 
         return analyze(
             market["symbol"],
@@ -259,6 +302,7 @@ class SignalBot:
             confirmation_15m,
             entry_5m,
             trend_label,
+            secondary_trend,
         ), trend_label, ""
 
     def save_setup(self, chat_id: int, market: dict, signal: Signal) -> int:
