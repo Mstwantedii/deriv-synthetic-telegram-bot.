@@ -14,7 +14,8 @@ class DerivClient:
     )
 
     def __init__(self, app_id: str, on_candle: Callable[[str, int, Candle], None]):
-        self.app_id = app_id
+        self.app_id = app_id if app_id.isdecimal() else "1089"
+        self.app_id_was_invalid = app_id != self.app_id
         self.on_candle = on_candle
         self._counter = 0
 

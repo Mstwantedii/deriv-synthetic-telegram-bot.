@@ -20,7 +20,8 @@ Volatility 10, 25, 100, 10s, 25s, 100s, 150s and Jump 10, 25, 100 are excluded. 
 - `/setup` opens pair-selection buttons; `/setup v75` requests one setup directly.
 - `/result` lists open setups and lets you record a win or loss.
 - `/result win SETUP_ID EXIT_PRICE` or `/result loss SETUP_ID EXIT_PRICE` computes the actual R multiple from the recorded entry and stop.
-- `/markets` lists supported active pairs; `/start` and `/help` show command help.
+- `/start` turns on persistent automatic monitoring; `/end` turns it off. The monitor button toggles the same state.
+- `/status` reports whether monitoring is on and tests the live Deriv candle connection; `/help` lists commands.
 
 The setup uses a 4-hour trend if 200 completed 4h candles are available; when 200 completed 1h candles are also available, both trends must agree. Otherwise it falls back to a 1-hour trend with 200 completed candles. It then checks fresh, consecutive 15-minute and 5-minute candles, 15-minute trend/structure confirmation, and a 5-minute liquidity sweep followed by structure shift, fair-value gap, and a confirmed midpoint retest before issuing an entry. Stale, malformed, or gapped recent data is rejected instead of guessed. Entry, stop, and target are rounded to the market's quote precision; the target is kept at least 3R from the stop. This remains a technical setup, not a guarantee of execution or profit, and it cannot account for spread or slippage.
 
@@ -34,9 +35,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Set `TELEGRAM_BOT_TOKEN` in the ignored `.env` file. `DERIV_APP_ID` may be left blank; the client uses its configured default. Do not put Telegram or Deriv account tokens in source files or commit them.
+Set `TELEGRAM_BOT_TOKEN` in the ignored `.env` file. `DERIV_APP_ID` must be a numeric Deriv application ID (the default is `1089`); it is not your Deriv account API token. A non-numeric value is ignored and the default is used. Set `MONITOR_INTERVAL_SECONDS` to adjust the automatic scan interval (default 300 seconds, minimum 60 seconds). Do not put Telegram or Deriv account tokens in source files or commit them.
 
-The market menu is built from the local allowlist, so it remains available when Deriv's optional active-symbol request is down. Live setup generation still requires fresh candles from Deriv; the WebSocket client tries both supported Deriv endpoints and reports the connection failure instead of claiming there is no setup. You can send `V75` as plain text, or use `/setup` and choose the pair.
+The market menu is built from the local allowlist, so it remains available when Deriv's optional active-symbol request is down. Live setup generation still requires fresh candles from Deriv; the WebSocket client tries both supported Deriv endpoints and `/status` checks whether candle data is currently reachable. If that check fails, the host's network or Deriv service must be fixed; code cannot supply missing live prices. You can send `V75` as plain text, or use `/setup` and choose the pair.
+
+`/start` and `/end` control per-chat monitoring state persisted in the local database. Repeated monitoring data-error messages are limited to once every six hours unless the error changes. Monitoring only runs while this process is running.
 
 Keep one process polling a Telegram bot token. Stop any previous `bot.py`/`main.py` process before starting the current `main.py`; Telegram returns HTTP 409 if another process is already polling.
 

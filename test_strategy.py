@@ -340,6 +340,13 @@ def test_deriv_client_tries_secondary_websocket_endpoint(monkeypatch) -> None:
     assert "ws.binaryws.com" in calls[1]
 
 
+def test_non_numeric_deriv_app_id_falls_back_to_public_id() -> None:
+    client = DerivClient("looks-like-an-account-token", lambda *_: None)
+
+    assert client.app_id == "1089"
+    assert client.app_id_was_invalid
+
+
 def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path) -> None:
     bot = SignalBot(tmp_path / "deriv-errors.sqlite3")
 
@@ -354,6 +361,78 @@ def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path
     assert signal is None
     assert trend == ""
     assert "Deriv endpoints unavailable" in error
+    bot.db.close()
+
+
+def test_start_and_end_toggle_persistent_chat_monitoring(tmp_path) -> None:
+    database_path = tmp_path / "monitor.sqlite3"
+    bot = SignalBot(database_path)
+    sent = []
+
+    async def capture_message(_session, _chat_id, text, reply_markup=None):
+        sent.append((text, reply_markup))
+
+    async def capture_telegram_request(_session, method, _payload):
+        assert method == "answerCallbackQuery"
+        return {}
+
+    bot.send_message = capture_message
+    bot.telegram_request = capture_telegram_request
+
+    async def exercise():
+        await bot.handle_command(None, {"chat": {"id": 11}, "text": "/start"})
+        assert bot.monitoring_enabled(11)
+        assert "Monitoring is ON" in sent[-1][0]
+        assert sent[-1][1]["inline_keyboard"][0][0]["callback_data"] == "monitor:off"
+
+        await bot.handle_command(None, {"chat": {"id": 11}, "text": "/end"})
+        assert not bot.monitoring_enabled(11)
+        assert "Monitoring is OFF" in sent[-1][0]
+        assert sent[-1][1]["inline_keyboard"][0][0]["callback_data"] == "monitor:on"
+
+        await bot.handle_callback(
+            None,
+            {"id": "callback-1", "data": "monitor:on", "message": {"chat": {"id": 11}}},
+        )
+        assert bot.monitoring_enabled(11)
+        await bot.handle_callback(
+            None,
+            {"id": "callback-2", "data": "monitor:off", "message": {"chat": {"id": 11}}},
+        )
+        assert not bot.monitoring_enabled(11)
+
+    asyncio.run(exercise())
+    bot.db.close()
+
+    restarted_bot = SignalBot(database_path)
+    assert not restarted_bot.monitoring_enabled(11)
+    restarted_bot.set_monitoring(11, True)
+    assert restarted_bot.should_notify_monitor_error(11, "feed unavailable")
+    assert not restarted_bot.should_notify_monitor_error(11, "feed unavailable")
+    restarted_bot.clear_monitor_error(11)
+    assert restarted_bot.should_notify_monitor_error(11, "feed unavailable")
+    restarted_bot.db.close()
+
+
+def test_status_reports_deriv_candle_feed_failure(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "status.sqlite3")
+    sent = []
+
+    async def unavailable_candles(*_args):
+        raise RuntimeError("websocket unavailable")
+
+    async def capture_message(_session, _chat_id, text, reply_markup=None):
+        sent.append((text, reply_markup))
+
+    bot.client.get_candles = unavailable_candles
+    bot.send_message = capture_message
+
+    asyncio.run(
+        bot.handle_command(None, {"chat": {"id": 13}, "text": "/status"})
+    )
+
+    assert "Monitoring: OFF" in sent[0][0]
+    assert "Deriv feed: unavailable (websocket unavailable)." in sent[0][0]
     bot.db.close()
 
 

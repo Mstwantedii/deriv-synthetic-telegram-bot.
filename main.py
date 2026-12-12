@@ -17,10 +17,14 @@ from strategy import Candle, Signal, analyze
 
 load_dotenv(override=True)
 
-APP_ID = os.getenv("DERIV_APP_ID", "").strip() or "1089"
+DEFAULT_APP_ID = "1089"
+CONFIGURED_APP_ID = os.getenv("DERIV_APP_ID", "").strip()
+APP_ID = CONFIGURED_APP_ID if CONFIGURED_APP_ID.isdecimal() else DEFAULT_APP_ID
+APP_ID_CONFIG_WARNING = bool(CONFIGURED_APP_ID and not CONFIGURED_APP_ID.isdecimal())
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 DATABASE_PATH = Path(os.getenv("RESULTS_DATABASE", "trade-results.sqlite3"))
+MONITOR_INTERVAL_SECONDS = max(60, int(os.getenv("MONITOR_INTERVAL_SECONDS", "300")))
 
 ALLOWED_ALIASES = {
     "v50", "v75",
@@ -194,6 +198,20 @@ class SignalBot:
                 result_source TEXT NOT NULL DEFAULT 'declared_hit'
             )
         """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS monitors (
+                chat_id INTEGER PRIMARY KEY,
+                enabled INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS monitor_notices (
+                chat_id INTEGER PRIMARY KEY,
+                error_signature TEXT NOT NULL,
+                notified_at INTEGER NOT NULL
+            )
+        """)
         columns = {
             row[1] for row in self.db.execute("PRAGMA table_info(setups)").fetchall()
         }
@@ -356,6 +374,172 @@ class SignalBot:
         )
         self.db.commit()
         return int(cursor.lastrowid), True
+
+    def set_monitoring(self, chat_id: int, enabled: bool) -> None:
+        self.db.execute(
+            """INSERT INTO monitors (chat_id, enabled, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET enabled = excluded.enabled,
+               updated_at = excluded.updated_at""",
+            (chat_id, int(enabled), int(time.time())),
+        )
+        self.db.commit()
+
+    def monitoring_enabled(self, chat_id: int) -> bool:
+        row = self.db.execute(
+            "SELECT enabled FROM monitors WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+        return bool(row and row[0])
+
+    def enabled_monitors(self) -> list[int]:
+        return [
+            row[0] for row in self.db.execute(
+                "SELECT chat_id FROM monitors WHERE enabled = 1"
+            ).fetchall()
+        ]
+
+    def should_notify_monitor_error(self, chat_id: int, signature: str) -> bool:
+        now = int(time.time())
+        row = self.db.execute(
+            "SELECT error_signature, notified_at FROM monitor_notices WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        if row and row[0] == signature and now - row[1] < 6 * 60 * 60:
+            return False
+        self.db.execute(
+            """INSERT INTO monitor_notices (chat_id, error_signature, notified_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET error_signature = excluded.error_signature,
+               notified_at = excluded.notified_at""",
+            (chat_id, signature, now),
+        )
+        self.db.commit()
+        return True
+
+    def clear_monitor_error(self, chat_id: int) -> None:
+        self.db.execute("DELETE FROM monitor_notices WHERE chat_id = ?", (chat_id,))
+        self.db.commit()
+
+    def monitoring_keyboard(self, enabled: bool) -> dict:
+        label = "🟢 Monitoring ON — turn off" if enabled else "⚪ Monitoring OFF — turn on"
+        callback = "monitor:off" if enabled else "monitor:on"
+        return make_keyboard([[(label, callback)]])
+
+    async def show_monitor_status(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+    ) -> None:
+        enabled = self.monitoring_enabled(chat_id)
+        try:
+            candles = await self.client.get_candles(FALLBACK_MARKETS[0]["symbol"], 60, 2)
+            if not candles:
+                feed_status = "Deriv feed: connected, but returned no candles."
+            else:
+                feed_status = (
+                    f"Deriv feed: connected; latest returned 1m close "
+                    f"{format_price(candles[-1].close, FALLBACK_MARKETS[0])}."
+                )
+        except Exception as exc:
+            feed_status = f"Deriv feed: unavailable ({exc})."
+        await self.send_message(
+            session,
+            chat_id,
+            f"Monitoring: {'ON' if enabled else 'OFF'}.\n"
+            f"Automatic scan interval: {MONITOR_INTERVAL_SECONDS // 60} minute(s).\n"
+            f"{feed_status}\n"
+            "Monitoring needs this bot process and a working Deriv candle connection.",
+            self.monitoring_keyboard(enabled),
+        )
+
+    async def monitor_loop(self) -> None:
+        await asyncio.sleep(2)
+        while True:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    for chat_id in self.enabled_monitors():
+                        if not self.monitoring_enabled(chat_id):
+                            continue
+                        try:
+                            await self.monitor_chat(session, chat_id)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            print(f"Monitor scan failed for chat {chat_id}: {type(exc).__name__}: {exc}")
+                            signature = f"{type(exc).__name__}: {exc}"
+                            if (
+                                self.monitoring_enabled(chat_id)
+                                and self.should_notify_monitor_error(chat_id, signature)
+                            ):
+                                await self.send_message(
+                                    session,
+                                    chat_id,
+                                    f"Automatic scan could not complete: {type(exc).__name__}. "
+                                    "Monitoring remains ON; use /status to check the Deriv feed.",
+                                    self.monitoring_keyboard(True),
+                                )
+                await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"Monitor loop error: {type(exc).__name__}: {exc}")
+                await asyncio.sleep(30)
+
+    async def monitor_chat(
+        self,
+        session: aiohttp.ClientSession,
+        chat_id: int,
+    ) -> None:
+        markets = await self.load_markets()
+        async def scan(market: dict) -> tuple[dict, Signal | None, str, str]:
+            signal, trend_label, error = await self.get_setup(market)
+            return market, signal, trend_label, error
+
+        results = await asyncio.gather(*(scan(market) for market in markets))
+        if not self.monitoring_enabled(chat_id):
+            return
+        found = []
+        errors = []
+        for market, signal, trend_label, error in results:
+            if error:
+                errors.append(f"{market['alias']}: {error}")
+                continue
+            if signal is None:
+                continue
+            try:
+                signal = snap_signal_to_market(signal, market)
+            except ValueError:
+                continue
+            setup_id, is_new = self.save_setup(chat_id, market, signal)
+            if is_new:
+                found.append((market, signal, trend_label, setup_id))
+
+        if found:
+            self.clear_monitor_error(chat_id)
+            for market, signal, trend_label, setup_id in found:
+                await self.send_message(
+                    session,
+                    chat_id,
+                    "Automatic scan found a new setup:\n"
+                    + format_signal(signal, market, trend_label)
+                    + f"\nSetup ID: {setup_id}",
+                    make_keyboard([[
+                        ("Record win/loss", f"result:choose:{setup_id}"),
+                        ("Monitoring ON — turn off", "monitor:off"),
+                    ]]),
+                )
+        elif errors:
+            message = (
+                "Automatic scan has no reliable Deriv data yet:\n"
+                + "\n".join(errors[:3])
+                + "\nMonitoring remains ON and will retry."
+            )
+            signature = "\n".join(errors[:3])
+            if self.should_notify_monitor_error(chat_id, signature):
+                await self.send_message(
+                    session, chat_id, message, self.monitoring_keyboard(True)
+                )
+        else:
+            self.clear_monitor_error(chat_id)
 
     async def report_setup(
         self,
@@ -599,9 +783,37 @@ class SignalBot:
             return
         command = parts[0].split("@", 1)[0].lower()
         args = parts[1:]
-        if command in {"/start", "/help"}:
+        if command == "/start":
+            self.set_monitoring(chat_id, True)
+            await self.send_message(
+                session,
+                chat_id,
+                f"Monitoring is ON. I’ll scan the allowed pairs every "
+                f"{MONITOR_INTERVAL_SECONDS // 60} minute(s) and message only new confirmed setups. "
+                f"The bot uses Deriv app ID {APP_ID}. It must stay running and Deriv must provide candle data.\n"
+                "Use /end to stop automatic scans or /status to check the feed.",
+                self.monitoring_keyboard(True),
+            )
+            return
+        if command == "/end":
+            self.set_monitoring(chat_id, False)
+            await self.send_message(
+                session,
+                chat_id,
+                "Monitoring is OFF. Automatic scans for this chat have stopped. "
+                "Use /start to turn them on again.",
+                self.monitoring_keyboard(False),
+            )
+            return
+        if command == "/status":
+            await self.show_monitor_status(session, chat_id)
+            return
+        if command == "/help":
             await self.send_message(session, chat_id, (
                 "Deriv synthetic setup bot\n"
+                "/start — turn automatic monitoring ON\n"
+                "/end — turn automatic monitoring OFF\n"
+                "/status — check monitoring and Deriv feed\n"
                 "/scan — choose a pair or scan all allowed pairs\n"
                 "/setup — choose a pair for a complete 4h/1h → 15m → 5m setup\n"
                 "/result — record win/loss and review R\n"
@@ -686,6 +898,25 @@ class SignalBot:
             await self.telegram_request(session, "answerCallbackQuery", {"callback_query_id": callback_id})
             return
         await self.telegram_request(session, "answerCallbackQuery", {"callback_query_id": callback_id})
+        if data == "monitor:on":
+            self.set_monitoring(chat_id, True)
+            await self.send_message(
+                session,
+                chat_id,
+                f"Monitoring is ON. I’ll scan every {MONITOR_INTERVAL_SECONDS // 60} minute(s). "
+                "Use /end to stop.",
+                self.monitoring_keyboard(True),
+            )
+            return
+        if data == "monitor:off":
+            self.set_monitoring(chat_id, False)
+            await self.send_message(
+                session,
+                chat_id,
+                "Monitoring is OFF. Use /start to turn it on again.",
+                self.monitoring_keyboard(False),
+            )
+            return
         if data == "dismiss":
             await self.send_message(session, chat_id, "Okay. Use /scan or /setup any time.")
             return
@@ -730,6 +961,9 @@ class SignalBot:
         await self.telegram_request(session, "setMyCommands", {
             "commands": [
                 {"command": "start", "description": "Start and show bot help"},
+                {"command": "end", "description": "Stop automatic monitoring"},
+                {"command": "status", "description": "Check monitor and Deriv data connection"},
+                {"command": "help", "description": "Show available commands"},
                 {"command": "scan", "description": "Choose a market or scan all allowed pairs"},
                 {"command": "setup", "description": "Get a full setup for one market"},
                 {"command": "result", "description": "Record an outcome and view R results"},
@@ -815,8 +1049,22 @@ class SignalBot:
     async def run(self) -> None:
         if not TELEGRAM_BOT_TOKEN:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is empty; set it in .env.")
+        if APP_ID_CONFIG_WARNING:
+            print(
+                "DERIV_APP_ID must be numeric; ignoring its value and using public app ID 1089. "
+                "Do not put a Deriv account API token in DERIV_APP_ID."
+            )
         print("Starting Deriv setup bot.")
-        await self.poll_telegram()
+        monitor_task = asyncio.create_task(self.monitor_loop())
+        try:
+            await self.poll_telegram()
+        finally:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
+            for task in self.update_tasks:
+                task.cancel()
+            if self.update_tasks:
+                await asyncio.gather(*self.update_tasks, return_exceptions=True)
 
 
 def main() -> None:
