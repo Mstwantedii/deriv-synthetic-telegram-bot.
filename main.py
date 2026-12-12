@@ -24,7 +24,7 @@ APP_ID_CONFIG_WARNING = bool(CONFIGURED_APP_ID and not CONFIGURED_APP_ID.isdecim
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 DATABASE_PATH = Path(os.getenv("RESULTS_DATABASE", "trade-results.sqlite3"))
-MONITOR_INTERVAL_SECONDS = max(60, int(os.getenv("MONITOR_INTERVAL_SECONDS", "300")))
+MONITOR_INTERVAL_SECONDS = max(60, int(os.getenv("MONITOR_INTERVAL_SECONDS", "60")))
 
 ALLOWED_ALIASES = {
     "v50", "v75",
@@ -159,14 +159,14 @@ def signal_keyboard(markets: list[dict]) -> dict | None:
     return make_keyboard(rows)
 
 
-def format_signal(signal: Signal, market: dict, trend_label: str) -> str:
+def format_signal(signal: Signal, market: dict) -> str:
     return (
         f"{market['display_name']} — {signal.direction.upper()} setup\n"
-        f"Entry: {format_price(signal.entry, market)} (confirmed FVG midpoint retest)\n"
+        f"Entry: {format_price(signal.entry, market)} (confirmed 15m FVG midpoint retest)\n"
         f"Stop: {format_price(signal.stop, market)}\n"
         f"Target (3R): {format_price(signal.take_profit, market)}\n"
         f"Planned reward:risk: at least 3:1 after price-tick rounding, before spread/slippage\n"
-        f"Timeframes: {trend_label} trend → 15m confirmation → 5m entry\n"
+        "Timeframe: completed 15m candles only\n"
         f"Conditions: {signal.reason}\n"
         "Signals are not guarantees; no trade was placed."
     )
@@ -177,6 +177,8 @@ class SignalBot:
         self.client = DerivClient(APP_ID, lambda *_: None)
         self.data_semaphore = asyncio.Semaphore(4)
         self.update_tasks: set[asyncio.Task] = set()
+        self.monitor_wakeup = asyncio.Event()
+        self.pending_monitor_notices: set[int] = set()
         self.market_catalog: list[dict] | None = None
         self.market_catalog_is_fallback = False
         self.market_catalog_error: str | None = None
@@ -283,69 +285,17 @@ class SignalBot:
         return None
 
     async def get_setup(self, market: dict) -> tuple[Signal | None, str, str]:
-        errors: list[str] = []
-        async def fetch(granularity: int, count: int) -> list[Candle]:
-            async with self.data_semaphore:
-                return await self.client.get_candles(market["symbol"], granularity, count)
-
         try:
-            trend_4h, trend_1h, confirmation_15m, entry_5m = await asyncio.gather(
-                fetch(14400, 240),
-                fetch(3600, 240),
-                fetch(900, 240),
-                fetch(300, 500),
-                return_exceptions=True,
-            )
+            async with self.data_semaphore:
+                candles = await self.client.get_candles(market["symbol"], 900, 240)
         except Exception as exc:
-            return None, "", f"Deriv data request failed: {type(exc).__name__}"
-
+            return None, "", f"Deriv 15m candle request failed: {type(exc).__name__}: {exc}"
         now = time.time()
-
-        def completed(value: object, duration: int) -> list[Candle]:
-            if isinstance(value, BaseException):
-                errors.append(f"{duration}s data unavailable ({type(value).__name__}: {value})")
-                return []
-            return [candle for candle in value if candle.epoch + duration <= now]
-
-        trend_4h = completed(trend_4h, 14400)
-        trend_1h = completed(trend_1h, 3600)
-        confirmation_15m = completed(confirmation_15m, 900)
-        entry_5m = completed(entry_5m, 300)
-        validation = (
-            (confirmation_15m, 900, 50, "15m"),
-            (entry_5m, 300, 30, "5m"),
-        )
-        for candles, interval, minimum, label in validation:
-            issue = history_error(candles, interval, minimum, now)
-            if issue:
-                details = "; ".join(errors)
-                if details:
-                    issue = f"{issue}; {details}"
-                return None, "", f"Unreliable {label} data: {issue}"
-
-        valid_4h = history_error(trend_4h, 14400, 200, now) is None
-        valid_1h = history_error(trend_1h, 3600, 200, now) is None
-        if valid_4h:
-            trend_candles, trend_label = trend_4h, "4h"
-            secondary_trend = trend_1h if valid_1h else None
-        elif valid_1h:
-            trend_candles, trend_label = trend_1h, "1h"
-            secondary_trend = None
-        else:
-            details = []
-            if errors:
-                details.extend(errors)
-            details.append("need 200 fresh, consecutive completed candles on 4h or 1h")
-            return None, "", "Unreliable trend data: " + "; ".join(details)
-
-        return analyze(
-            market["symbol"],
-            trend_candles,
-            confirmation_15m,
-            entry_5m,
-            trend_label,
-            secondary_trend,
-        ), trend_label, ""
+        candles = [candle for candle in candles if candle.epoch + 900 <= now]
+        issue = history_error(candles, 900, 200, now)
+        if issue:
+            return None, "", f"Unreliable 15m data: {issue}"
+        return analyze(market["symbol"], candles), "15m", ""
 
     def save_setup(self, chat_id: int, market: dict, signal: Signal) -> tuple[int, bool]:
         if signal.trigger_epoch > 0:
@@ -383,6 +333,11 @@ class SignalBot:
             (chat_id, int(enabled), int(time.time())),
         )
         self.db.commit()
+        if enabled:
+            self.pending_monitor_notices.add(chat_id)
+            self.monitor_wakeup.set()
+        else:
+            self.pending_monitor_notices.discard(chat_id)
 
     def monitoring_enabled(self, chat_id: int) -> bool:
         row = self.db.execute(
@@ -431,12 +386,12 @@ class SignalBot:
     ) -> None:
         enabled = self.monitoring_enabled(chat_id)
         try:
-            candles = await self.client.get_candles(FALLBACK_MARKETS[0]["symbol"], 60, 2)
+            candles = await self.client.get_candles(FALLBACK_MARKETS[0]["symbol"], 900, 2)
             if not candles:
                 feed_status = "Deriv feed: connected, but returned no candles."
             else:
                 feed_status = (
-                    f"Deriv feed: connected; latest returned 1m close "
+                    f"Deriv feed: connected; latest returned 15m close "
                     f"{format_price(candles[-1].close, FALLBACK_MARKETS[0])}."
                 )
         except Exception as exc:
@@ -452,18 +407,24 @@ class SignalBot:
         )
 
     async def monitor_loop(self) -> None:
-        await asyncio.sleep(2)
         while True:
+            self.monitor_wakeup.clear()
             try:
                 async with aiohttp.ClientSession() as session:
                     for chat_id in self.enabled_monitors():
                         if not self.monitoring_enabled(chat_id):
                             continue
                         try:
-                            await self.monitor_chat(session, chat_id)
+                            await self.monitor_chat(
+                                session,
+                                chat_id,
+                                notify_no_setup=chat_id in self.pending_monitor_notices,
+                            )
+                            self.pending_monitor_notices.discard(chat_id)
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
+                            self.pending_monitor_notices.discard(chat_id)
                             print(f"Monitor scan failed for chat {chat_id}: {type(exc).__name__}: {exc}")
                             signature = f"{type(exc).__name__}: {exc}"
                             if (
@@ -477,7 +438,12 @@ class SignalBot:
                                     "Monitoring remains ON; use /status to check the Deriv feed.",
                                     self.monitoring_keyboard(True),
                                 )
-                await asyncio.sleep(MONITOR_INTERVAL_SECONDS)
+                try:
+                    await asyncio.wait_for(
+                        self.monitor_wakeup.wait(), timeout=MONITOR_INTERVAL_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -488,6 +454,7 @@ class SignalBot:
         self,
         session: aiohttp.ClientSession,
         chat_id: int,
+        notify_no_setup: bool = False,
     ) -> None:
         markets = await self.load_markets()
         async def scan(market: dict) -> tuple[dict, Signal | None, str, str]:
@@ -498,6 +465,7 @@ class SignalBot:
         if not self.monitoring_enabled(chat_id):
             return
         found = []
+        already_logged = False
         errors = []
         for market, signal, trend_label, error in results:
             if error:
@@ -512,6 +480,8 @@ class SignalBot:
             setup_id, is_new = self.save_setup(chat_id, market, signal)
             if is_new:
                 found.append((market, signal, trend_label, setup_id))
+            else:
+                already_logged = True
 
         if found:
             self.clear_monitor_error(chat_id)
@@ -520,7 +490,7 @@ class SignalBot:
                     session,
                     chat_id,
                     "Automatic scan found a new setup:\n"
-                    + format_signal(signal, market, trend_label)
+                    + format_signal(signal, market)
                     + f"\nSetup ID: {setup_id}",
                     make_keyboard([[
                         ("Record win/loss", f"result:choose:{setup_id}"),
@@ -540,6 +510,23 @@ class SignalBot:
                 )
         else:
             self.clear_monitor_error(chat_id)
+            if notify_no_setup:
+                if already_logged:
+                    text = (
+                        "Initial automatic 15m scan complete: a valid setup was already logged; "
+                        "no duplicate alert was sent."
+                    )
+                else:
+                    text = (
+                        "Initial automatic scan complete: no valid 15m setup found on the allowed pairs. "
+                        "No entry is recommended; monitoring will check again."
+                    )
+                await self.send_message(
+                    session,
+                    chat_id,
+                    text,
+                    self.monitoring_keyboard(True),
+                )
 
     async def report_setup(
         self,
@@ -555,9 +542,8 @@ class SignalBot:
             await self.send_message(
                 session,
                 chat_id,
-                f"{market['display_name']}: no confirmed setup. "
-                f"Checked {trend_label} trend, 15m confirmation, and 5m sweep/MSS/FVG. "
-                "No entry is recommended.",
+                f"{market['display_name']}: no valid 15m setup. "
+                "The full 15m criteria were not all confirmed, so no entry is recommended.",
             )
             return
         try:
@@ -580,7 +566,7 @@ class SignalBot:
         await self.send_message(
             session,
             chat_id,
-            format_signal(signal, market, trend_label)
+            format_signal(signal, market)
             + f"\nSetup ID: {setup_id} (record outcome with /result)",
             make_keyboard([[("Record win/loss", f"result:choose:{setup_id}")]]),
         )
@@ -640,21 +626,22 @@ class SignalBot:
                     f"SL {format_price(signal.stop, market)}, "
                     f"TP {format_price(signal.take_profit, market)} (3R)"
                 )
-        text = "Scan complete (4h/1h trend → 15m confirmation → 5m entry):\n" + "\n".join(lines)
+        text = "Scan complete (15m candles only):\n" + "\n".join(lines)
         if len(text) > 3900:
             text = text[:3850] + "\n…List shortened."
         if found:
             await self.send_message(
                 session,
                 chat_id,
-                text + "\n\nSetup found. Choose a pair to refresh the full entry plan.",
+                text + "\n\nValid setup found. Choose a pair to refresh the full 15m entry plan.",
                 signal_keyboard(found),
             )
         else:
             await self.send_message(
                 session,
                 chat_id,
-                text + "\n\nWould you like to request a setup for one pair?",
+                text + "\n\nNo valid setup found. No entry is recommended. "
+                "Choose a pair for a fresh 15m-only check?",
                 make_keyboard([[("Yes — choose pair", "setup:choose"), ("No", "dismiss")]]),
             )
 
@@ -788,9 +775,9 @@ class SignalBot:
             await self.send_message(
                 session,
                 chat_id,
-                f"Monitoring is ON. I’ll scan the allowed pairs every "
-                f"{MONITOR_INTERVAL_SECONDS // 60} minute(s) and message only new confirmed setups. "
-                f"The bot uses Deriv app ID {APP_ID}. It must stay running and Deriv must provide candle data.\n"
+                f"Monitoring is ON. I’m starting a 15m-only scan now, then checking every "
+                f"{MONITOR_INTERVAL_SECONDS // 60} minute(s) for new confirmed setups. "
+                f"The bot uses Deriv app ID {APP_ID}. It needs completed candles from Deriv.\n"
                 "Use /end to stop automatic scans or /status to check the feed.",
                 self.monitoring_keyboard(True),
             )
@@ -815,7 +802,7 @@ class SignalBot:
                 "/end — turn automatic monitoring OFF\n"
                 "/status — check monitoring and Deriv feed\n"
                 "/scan — choose a pair or scan all allowed pairs\n"
-                "/setup — choose a pair for a complete 4h/1h → 15m → 5m setup\n"
+                "/setup — choose a pair for a 15m-only setup\n"
                 "/result — record win/loss and review R\n"
                 "/markets — list supported pairs\n"
                 "You can also send a pair name like V75 directly.\n\n"
@@ -960,12 +947,12 @@ class SignalBot:
     async def configure_commands(self, session: aiohttp.ClientSession) -> None:
         await self.telegram_request(session, "setMyCommands", {
             "commands": [
-                {"command": "start", "description": "Start and show bot help"},
+                {"command": "start", "description": "Start monitoring and scan now"},
                 {"command": "end", "description": "Stop automatic monitoring"},
                 {"command": "status", "description": "Check monitor and Deriv data connection"},
                 {"command": "help", "description": "Show available commands"},
                 {"command": "scan", "description": "Choose a market or scan all allowed pairs"},
-                {"command": "setup", "description": "Get a full setup for one market"},
+                {"command": "setup", "description": "Get a 15m setup for one market"},
                 {"command": "result", "description": "Record an outcome and view R results"},
                 {"command": "markets", "description": "List active supported pairs"},
             ]

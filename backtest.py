@@ -62,8 +62,6 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
     now = time.time()
     candles_5m = [candle for candle in candles_5m if candle.epoch + 300 <= now]
     candles_15m = resample(candles_5m, 900)
-    candles_1h = resample(candles_5m, 3600)
-    candles_4h = resample(candles_5m, 14400)
     trades = []
     active = None
 
@@ -77,24 +75,9 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
 
         epoch = current.epoch
         history_15m = [c for c in candles_15m if c.epoch + 900 <= epoch + 300]
-        history_1h = [c for c in candles_1h if c.epoch + 3600 <= epoch + 300]
-        history_4h = [c for c in candles_4h if c.epoch + 14400 <= epoch + 300]
-        history_5m = candles_5m[max(0, index - 499):index + 1]
-        if len(history_4h) >= 200:
-            trend, trend_label = history_4h[-240:], "4h"
-        elif len(history_1h) >= 200:
-            trend, trend_label = history_1h[-240:], "1h"
-        else:
+        if len(history_15m) < 200:
             continue
-        secondary_trend = history_1h[-240:] if trend_label == "4h" and len(history_1h) >= 200 else None
-        signal = analyze(
-            symbol,
-            trend,
-            history_15m[-240:],
-            history_5m,
-            trend_label,
-            secondary_trend,
-        )
+        signal = analyze(symbol, history_15m[-240:])
         if signal:
             active = {
                 "direction": signal.direction,

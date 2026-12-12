@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import pytest
 
@@ -22,7 +23,7 @@ def rising_candles(count: int, step: float = 0.02) -> list[Candle]:
     candles = []
     for index in range(count):
         close = 100 + index * step
-        candles.append(Candle(index * 60, close, close + 0.08, close - 0.08, close))
+        candles.append(Candle(index * 900, close, close + 0.08, close - 0.08, close))
     return candles
 
 
@@ -30,100 +31,57 @@ def falling_candles(count: int, step: float = 0.02) -> list[Candle]:
     candles = []
     for index in range(count):
         close = 110 - index * step
-        candles.append(Candle(index * 60, close, close + 0.08, close - 0.08, close))
+        candles.append(Candle(index * 900, close, close + 0.08, close - 0.08, close))
     return candles
 
 
-def bullish_entry_setup() -> list[Candle]:
-    candles = rising_candles(220)
-    level = min(candle.low for candle in candles[192:212])
+def bullish_15m_setup() -> list[Candle]:
+    candles = rising_candles(240)
+    level = min(candle.low for candle in candles[212:232])
     sweep_close = level + 0.02
-    candles[212] = Candle(212 * 60, sweep_close, sweep_close + 0.1, level - 0.2, sweep_close)
-    candles[216] = Candle(216 * 60, 104.3, 104.55, 104.25, 104.5)
-    candles[217] = Candle(217 * 60, 104.55, 105.0, 104.5, 104.65)
-    candles[218] = Candle(218 * 60, 104.8, 104.9, 104.75, 104.85)
-    candles[219] = Candle(219 * 60, 104.68, 104.8, 104.6, 104.7)
+    candles[232] = Candle(232 * 900, sweep_close, sweep_close + 0.1, level - 0.2, sweep_close)
+    candles[236] = Candle(236 * 900, 105.02, 105.15, 104.98, 105.1)
+    candles[237] = Candle(237 * 900, 105.1, 105.9, 105.0, 105.2)
+    candles[238] = Candle(238 * 900, 105.3, 105.55, 105.25, 105.5)
+    candles[239] = Candle(239 * 900, 105.3, 105.45, 105.1, 105.35)
     return candles
 
 
-def bearish_entry_setup() -> list[Candle]:
-    candles = falling_candles(220)
-    level = max(candle.high for candle in candles[192:212])
+def bearish_15m_setup() -> list[Candle]:
+    candles = falling_candles(240)
+    level = max(candle.high for candle in candles[212:232])
     sweep_close = level - 0.02
-    candles[212] = Candle(212 * 60, sweep_close, level + 0.2, sweep_close - 0.1, sweep_close)
-    candles[216] = Candle(216 * 60, 105.7, 105.75, 105.45, 105.5)
-    candles[217] = Candle(217 * 60, 105.5, 105.6, 105.0, 105.4)
-    candles[218] = Candle(218 * 60, 105.2, 105.3, 105.1, 105.25)
-    candles[219] = Candle(219 * 60, 105.38, 105.4, 105.2, 105.35)
-    return candles
-
-
-def bullish_confirmation() -> list[Candle]:
-    candles = rising_candles(220)
-    candles[-1] = Candle(219 * 900, 106.0, 106.1, 105.9, 106.5)
-    return candles
-
-
-def bearish_confirmation() -> list[Candle]:
-    candles = falling_candles(220)
-    candles[-1] = Candle(219 * 900, 104.0, 104.1, 103.9, 103.5)
+    candles[232] = Candle(232 * 900, sweep_close, level + 0.2, sweep_close - 0.1, sweep_close)
+    candles[236] = Candle(236 * 900, 104.9, 104.95, 104.75, 104.8)
+    candles[237] = Candle(237 * 900, 104.75, 104.9, 104.4, 104.6)
+    candles[238] = Candle(238 * 900, 104.55, 104.6, 104.4, 104.5)
+    candles[239] = Candle(239 * 900, 104.65, 104.8, 104.5, 104.55)
     return candles
 
 
 def test_analyze_returns_no_signal_without_complete_setup() -> None:
-    signal = analyze(
-        "1HZ75V",
-        rising_candles(220),
-        rising_candles(220),
-        rising_candles(220),
-        "4h",
-    )
-    assert signal is None
+    assert analyze("1HZ75V", rising_candles(220)) is None
 
 
-def test_bullish_setup_uses_4h_trend_15m_confirmation_and_5m_entry() -> None:
-    signal = analyze(
-        "1HZ75V",
-        rising_candles(220),
-        bullish_confirmation(),
-        bullish_entry_setup(),
-        "4h",
-    )
+def test_bullish_setup_uses_only_completed_15m_candles() -> None:
+    signal = analyze("1HZ75V", bullish_15m_setup())
     assert signal is not None
     assert signal.direction == "buy"
-    assert signal.timeframe == "5m"
+    assert signal.timeframe == "15m"
     assert signal.stop < signal.entry < signal.take_profit
     assert abs((signal.take_profit - signal.entry) / (signal.entry - signal.stop) - 3) < 1e-9
 
 
-def test_bearish_setup_uses_1h_trend_15m_confirmation_and_5m_entry() -> None:
-    signal = analyze(
-        "1HZ75V",
-        falling_candles(220),
-        bearish_confirmation(),
-        bearish_entry_setup(),
-        "1h",
-    )
+def test_bearish_setup_uses_only_completed_15m_candles() -> None:
+    signal = analyze("1HZ75V", bearish_15m_setup())
     assert signal is not None
     assert signal.direction == "sell"
     assert signal.take_profit < signal.entry < signal.stop
     assert abs((signal.entry - signal.take_profit) / (signal.stop - signal.entry) - 3) < 1e-9
 
 
-def test_opposing_secondary_trend_blocks_setup() -> None:
-    signal = analyze(
-        "1HZ75V",
-        rising_candles(220),
-        bullish_confirmation(),
-        bullish_entry_setup(),
-        "4h",
-        falling_candles(220),
-    )
-    assert signal is None
-
-
-def test_5m_confirmation_can_follow_a_liquidity_sweep() -> None:
-    candles = bullish_entry_setup()
+def test_15m_setup_requires_sweep_shift_and_fvg_retest() -> None:
+    candles = bullish_15m_setup()
     sweep = recent_sweep(candles, "buy")
     assert sweep is not None and sweep[0] < len(candles) - 1
     shift = recent_structure_shift(candles, "buy", sweep[0])
@@ -349,8 +307,10 @@ def test_non_numeric_deriv_app_id_falls_back_to_public_id() -> None:
 
 def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path) -> None:
     bot = SignalBot(tmp_path / "deriv-errors.sqlite3")
+    calls = []
 
-    async def fail_get_candles(*_args):
+    async def fail_get_candles(symbol, granularity, count):
+        calls.append((symbol, granularity, count))
         raise RuntimeError("Deriv endpoints unavailable (HTTP 520)")
 
     bot.client.get_candles = fail_get_candles
@@ -361,6 +321,57 @@ def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path
     assert signal is None
     assert trend == ""
     assert "Deriv endpoints unavailable" in error
+    assert calls == [(market["symbol"], 900, 240)]
+    bot.db.close()
+
+
+def test_setup_uses_only_fresh_completed_15m_candles(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "15m-setup.sqlite3")
+    market = FALLBACK_MARKETS[0].copy()
+    latest_epoch = int(time.time() // 900) * 900 - 900
+    offset = latest_epoch - 239 * 900
+    candles = [
+        Candle(candle.epoch + offset, candle.open, candle.high, candle.low, candle.close)
+        for candle in bullish_15m_setup()
+    ]
+    candles.append(Candle(latest_epoch + 900, 105.35, 105.6, 105.2, 105.5))
+    calls = []
+
+    async def get_candles(symbol, granularity, count):
+        calls.append((symbol, granularity, count))
+        return candles
+
+    bot.client.get_candles = get_candles
+
+    signal, timeframe, error = asyncio.run(bot.get_setup(market))
+
+    assert not error
+    assert calls == [(market["symbol"], 900, 240)]
+    assert timeframe == "15m"
+    assert signal is not None and signal.timeframe == "15m"
+    assert signal.trigger_epoch == latest_epoch
+    bot.db.close()
+
+
+def test_monitor_start_scan_reports_no_valid_setup(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "monitor-no-setup.sqlite3")
+    bot.market_catalog = [FALLBACK_MARKETS[0].copy()]
+    bot.set_monitoring(14, True)
+    sent = []
+
+    async def no_setup(_market):
+        return None, "15m", ""
+
+    async def capture_message(_session, _chat_id, text, reply_markup=None):
+        sent.append(text)
+
+    bot.get_setup = no_setup
+    bot.send_message = capture_message
+
+    asyncio.run(bot.monitor_chat(None, 14, notify_no_setup=True))
+
+    assert "no valid 15m setup found" in sent[0]
+    assert bot.monitor_wakeup.is_set()
     bot.db.close()
 
 
@@ -382,6 +393,7 @@ def test_start_and_end_toggle_persistent_chat_monitoring(tmp_path) -> None:
     async def exercise():
         await bot.handle_command(None, {"chat": {"id": 11}, "text": "/start"})
         assert bot.monitoring_enabled(11)
+        assert bot.monitor_wakeup.is_set()
         assert "Monitoring is ON" in sent[-1][0]
         assert sent[-1][1]["inline_keyboard"][0][0]["callback_data"] == "monitor:off"
 

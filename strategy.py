@@ -20,7 +20,7 @@ class Signal:
     stop: float
     take_profit: float
     reason: str
-    timeframe: str = "5m"
+    timeframe: str = "15m"
     trigger_epoch: int = 0
 
 
@@ -126,68 +126,39 @@ def recent_fvg_after(
 
 def analyze(
     symbol: str,
-    trend_candles: Sequence[Candle],
-    confirmation_15m: Sequence[Candle],
-    entry_5m: Sequence[Candle],
-    trend_label: str = "4h",
-    secondary_trend_candles: Optional[Sequence[Candle]] = None,
+    candles_15m: Sequence[Candle],
 ) -> Optional[Signal]:
-    if len(trend_candles) < 200 or len(confirmation_15m) < 50 or len(entry_5m) < 30:
+    if len(candles_15m) < 200:
         return None
 
-    trend_closes = [candle.close for candle in trend_candles]
-    confirmation_closes = [candle.close for candle in confirmation_15m]
-    entry_closes = [candle.close for candle in entry_5m]
-    trend_ema50 = ema(trend_closes, 50)
-    trend_ema200 = ema(trend_closes, 200)
-    confirm_ema50 = ema(confirmation_closes, 50)
-    momentum = rsi(entry_closes)
-    volatility = atr(entry_5m)
-    if None in (trend_ema50, trend_ema200, confirm_ema50, momentum, volatility):
+    closes = [candle.close for candle in candles_15m]
+    ema50 = ema(closes, 50)
+    ema200 = ema(closes, 200)
+    momentum = rsi(closes)
+    volatility = atr(candles_15m)
+    if None in (ema50, ema200, momentum, volatility):
         return None
 
-    trend_up = trend_ema50 > trend_ema200 and trend_closes[-1] > trend_ema50
-    trend_down = trend_ema50 < trend_ema200 and trend_closes[-1] < trend_ema50
-    if secondary_trend_candles is not None:
-        secondary_closes = [candle.close for candle in secondary_trend_candles]
-        secondary_ema50 = ema(secondary_closes, 50)
-        secondary_ema200 = ema(secondary_closes, 200)
-        if secondary_ema50 is None or secondary_ema200 is None:
-            return None
-        trend_up = (
-            trend_up
-            and secondary_ema50 > secondary_ema200
-            and secondary_closes[-1] > secondary_ema50
-        )
-        trend_down = (
-            trend_down
-            and secondary_ema50 < secondary_ema200
-            and secondary_closes[-1] < secondary_ema50
-        )
-    confirmed_up = confirmation_closes[-1] > confirm_ema50 and has_structure_shift(
-        confirmation_15m, "buy", lookback=5
-    )
-    confirmed_down = confirmation_closes[-1] < confirm_ema50 and has_structure_shift(
-        confirmation_15m, "sell", lookback=5
-    )
+    trend_up = ema50 > ema200 and closes[-1] > ema50
+    trend_down = ema50 < ema200 and closes[-1] < ema50
 
-    for direction, trend_ok, confirmation_ok, momentum_ok in (
-        ("buy", trend_up, confirmed_up, momentum > 50),
-        ("sell", trend_down, confirmed_down, momentum < 50),
+    for direction, trend_ok, momentum_ok in (
+        ("buy", trend_up, momentum > 50),
+        ("sell", trend_down, momentum < 50),
     ):
-        sweep = recent_sweep(entry_5m, direction)
-        if not (trend_ok and confirmation_ok and momentum_ok and sweep):
+        sweep = recent_sweep(candles_15m, direction)
+        if not (trend_ok and momentum_ok and sweep):
             continue
-        shift_index = recent_structure_shift(entry_5m, direction, sweep[0])
+        shift_index = recent_structure_shift(candles_15m, direction, sweep[0])
         if shift_index is None:
             continue
-        fvg = recent_fvg_after(entry_5m, shift_index, direction)
+        fvg = recent_fvg_after(candles_15m, shift_index, direction)
         if fvg is None:
             continue
 
         _, zone_low, zone_high = fvg
         zone_midpoint = (zone_low + zone_high) / 2
-        retest = entry_5m[-1]
+        retest = candles_15m[-1]
         if direction == "buy":
             if not (retest.low <= zone_midpoint <= retest.close and retest.close > zone_low):
                 continue
@@ -202,8 +173,9 @@ def analyze(
                 entry,
                 stop,
                 entry + 3 * risk,
-                f"{trend_label} trend + 15m confirmation + 5m sweep/MSS + FVG midpoint retest",
-                trigger_epoch=entry_5m[-1].epoch,
+                "15m EMA trend + RSI momentum + liquidity sweep + structure shift + FVG midpoint retest",
+                timeframe="15m",
+                trigger_epoch=candles_15m[-1].epoch,
             )
 
         if not (retest.high >= zone_midpoint >= retest.close and retest.close < zone_high):
@@ -219,7 +191,8 @@ def analyze(
             entry,
             stop,
             entry - 3 * risk,
-            f"{trend_label} trend + 15m confirmation + 5m sweep/MSS + FVG midpoint retest",
-            trigger_epoch=entry_5m[-1].epoch,
+            "15m EMA trend + RSI momentum + liquidity sweep + structure shift + FVG midpoint retest",
+            timeframe="15m",
+            trigger_epoch=candles_15m[-1].epoch,
         )
     return None
