@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import time
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
 import aiohttp
@@ -21,11 +22,10 @@ DATABASE_PATH = Path(os.getenv("RESULTS_DATABASE", "trade-results.sqlite3"))
 
 ALLOWED_ALIASES = {
     "v50", "v75",
-    "v10s", "v25s", "v50s", "v75s", "v100s",
+    "v50s", "v75s",
     "jump50", "jump75",
 }
 SCAN_ALL_KEY = "scan:all"
-MARKET_PREFIX = "market:"
 
 
 def normalize(value: str) -> str:
@@ -61,6 +61,30 @@ def format_price(value: float, market: dict) -> str:
     return f"{value:.{market_decimals(market)}f}"
 
 
+def snap_signal_to_market(signal: Signal, market: dict) -> Signal:
+    quantum = Decimal(1).scaleb(-market_decimals(market))
+    entry = Decimal(str(signal.entry)).quantize(quantum, rounding=ROUND_HALF_UP)
+    if signal.direction == "buy":
+        stop = Decimal(str(signal.stop)).quantize(quantum, rounding=ROUND_FLOOR)
+        risk = entry - stop
+        target = (entry + 3 * risk).quantize(quantum, rounding=ROUND_CEILING)
+    else:
+        stop = Decimal(str(signal.stop)).quantize(quantum, rounding=ROUND_CEILING)
+        risk = stop - entry
+        target = (entry - 3 * risk).quantize(quantum, rounding=ROUND_FLOOR)
+    if risk <= 0:
+        raise ValueError("Rounded stop must remain beyond the entry price.")
+    return Signal(
+        signal.direction,
+        signal.symbol,
+        float(entry),
+        float(stop),
+        float(target),
+        signal.reason,
+        signal.timeframe,
+    )
+
+
 def make_keyboard(rows: list[list[tuple[str, str]]]) -> dict:
     return {"inline_keyboard": [
         [{"text": label, "callback_data": data} for label, data in row]
@@ -93,10 +117,10 @@ def signal_keyboard(markets: list[dict]) -> dict | None:
 def format_signal(signal: Signal, market: dict, trend_label: str) -> str:
     return (
         f"{market['display_name']} — {signal.direction.upper()} setup\n"
-        f"Entry: {format_price(signal.entry, market)} (last completed 5m close)\n"
+        f"Entry: {format_price(signal.entry, market)} (confirmed FVG midpoint retest)\n"
         f"Stop: {format_price(signal.stop, market)}\n"
         f"Target (3R): {format_price(signal.take_profit, market)}\n"
-        f"Planned reward:risk: 3:1 before spread/slippage\n"
+        f"Planned reward:risk: at least 3:1 after price-tick rounding, before spread/slippage\n"
         f"Timeframes: {trend_label} trend → 15m confirmation → 5m entry\n"
         f"Conditions: {signal.reason}\n"
         "Signals are not guarantees; no trade was placed."
@@ -275,6 +299,15 @@ class SignalBot:
                 "No entry is recommended.",
             )
             return
+        try:
+            signal = snap_signal_to_market(signal, market)
+        except ValueError:
+            await self.send_message(
+                session,
+                chat_id,
+                f"{market['display_name']}: price tick rounding removed the valid risk distance; no setup issued.",
+            )
+            return
         setup_id = self.save_setup(chat_id, market, signal)
         await self.send_message(
             session,
@@ -326,6 +359,11 @@ class SignalBot:
             elif signal is None:
                 lines.append(f"{market['alias']}: no setup")
             else:
+                try:
+                    signal = snap_signal_to_market(signal, market)
+                except ValueError:
+                    lines.append(f"{market['alias']}: no setup after tick rounding")
+                    continue
                 found.append(market)
                 lines.append(
                     f"{market['alias']}: {signal.direction.upper()} "
@@ -456,8 +494,8 @@ class SignalBot:
                 "/setup — choose a pair for a complete 4h/1h → 15m → 5m setup\n"
                 "/result — record win/loss and review R\n"
                 "/markets — list supported pairs\n\n"
-                "Allowed: v50, v75, v10s, v25s, v50s, v75s, v100s, jump50, jump75. "
-                "Removed: v10, v25, v100, v150s, jump10, jump25, jump100."
+                "Allowed: v50, v75, v50s, v75s, jump50, jump75. "
+                "Removed: v10, v25, v100, v10s, v25s, v100s, v150s, jump10, jump25, jump100."
             ))
             return
         if command == "/markets":

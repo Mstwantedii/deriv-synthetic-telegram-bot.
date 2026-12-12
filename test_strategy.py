@@ -1,8 +1,8 @@
 import asyncio
 
-from main import ALLOWED_ALIASES, market_alias, market_decimals, normalize
+from main import ALLOWED_ALIASES, market_alias, market_decimals, normalize, snap_signal_to_market
 from main import SignalBot
-from strategy import Candle, Signal, analyze, has_fvg_after, has_structure_shift, recent_sweep
+from strategy import Candle, Signal, analyze, recent_fvg_after, recent_structure_shift, recent_sweep
 
 
 def rising_candles(count: int, step: float = 0.02) -> list[Candle]:
@@ -26,9 +26,10 @@ def bullish_entry_setup() -> list[Candle]:
     level = min(candle.low for candle in candles[192:212])
     sweep_close = level + 0.02
     candles[212] = Candle(212 * 60, sweep_close, sweep_close + 0.1, level - 0.2, sweep_close)
-    candles[217] = Candle(217 * 60, 104.0, 104.1, 103.9, 104.0)
-    candles[218] = Candle(218 * 60, 104.2, 104.3, 104.1, 104.2)
-    candles[219] = Candle(219 * 60, 104.7, 104.8, 104.4, 104.7)
+    candles[216] = Candle(216 * 60, 104.3, 104.55, 104.25, 104.5)
+    candles[217] = Candle(217 * 60, 104.55, 105.0, 104.5, 104.65)
+    candles[218] = Candle(218 * 60, 104.8, 104.9, 104.75, 104.85)
+    candles[219] = Candle(219 * 60, 104.68, 104.8, 104.6, 104.7)
     return candles
 
 
@@ -37,9 +38,10 @@ def bearish_entry_setup() -> list[Candle]:
     level = max(candle.high for candle in candles[192:212])
     sweep_close = level - 0.02
     candles[212] = Candle(212 * 60, sweep_close, level + 0.2, sweep_close - 0.1, sweep_close)
-    candles[217] = Candle(217 * 60, 106.0, 106.1, 105.9, 106.0)
-    candles[218] = Candle(218 * 60, 105.8, 105.9, 105.7, 105.8)
-    candles[219] = Candle(219 * 60, 105.3, 105.4, 105.0, 105.3)
+    candles[216] = Candle(216 * 60, 105.7, 105.75, 105.45, 105.5)
+    candles[217] = Candle(217 * 60, 105.5, 105.6, 105.0, 105.4)
+    candles[218] = Candle(218 * 60, 105.2, 105.3, 105.1, 105.25)
+    candles[219] = Candle(219 * 60, 105.38, 105.4, 105.2, 105.35)
     return candles
 
 
@@ -99,14 +101,14 @@ def test_5m_confirmation_can_follow_a_liquidity_sweep() -> None:
     candles = bullish_entry_setup()
     sweep = recent_sweep(candles, "buy")
     assert sweep is not None and sweep[0] < len(candles) - 1
-    assert has_structure_shift(candles, "buy")
-    assert has_fvg_after(candles, sweep[0], "buy")
+    shift = recent_structure_shift(candles, "buy", sweep[0])
+    assert shift is not None
+    fvg = recent_fvg_after(candles, shift, "buy")
+    assert fvg is not None and fvg[0] < len(candles) - 1
 
 
 def test_supported_market_allowlist_excludes_requested_indices() -> None:
-    assert ALLOWED_ALIASES == {
-        "v50", "v75", "v10s", "v25s", "v50s", "v75s", "v100s", "jump50", "jump75"
-    }
+    assert ALLOWED_ALIASES == {"v50", "v75", "v50s", "v75s", "jump50", "jump75"}
     assert market_alias("Volatility 75 Index") == "v75"
     assert market_alias("Volatility 50 (1s) Index") == "v50s"
     assert market_alias("Jump 50 Index") == "jump50"
@@ -114,6 +116,9 @@ def test_supported_market_allowlist_excludes_requested_indices() -> None:
         "Volatility 10 Index",
         "Volatility 25 Index",
         "Volatility 100 Index",
+        "Volatility 10 (1s) Index",
+        "Volatility 25 (1s) Index",
+        "Volatility 100 (1s) Index",
         "Volatility 150 (1s) Index",
         "Jump 10 Index",
         "Jump 25 Index",
@@ -127,6 +132,20 @@ def test_price_precision_uses_deriv_pip_size() -> None:
     assert market_decimals({"pip": "0.0001"}) == 4
     assert market_decimals({}) == 5
     assert normalize("Volatility 75 (1s)") == "volatility751s"
+
+
+def test_price_tick_rounding_preserves_at_least_three_to_one_rr() -> None:
+    market = {"pip": "0.1"}
+    buy = snap_signal_to_market(Signal("buy", "R_75", 100.04, 98.96, 0, "test"), market)
+    sell = snap_signal_to_market(Signal("sell", "R_75", 100.04, 101.06, 0, "test"), market)
+
+    assert buy.entry == 100.0
+    assert buy.stop == 98.9
+    assert (buy.take_profit - buy.entry) / (buy.entry - buy.stop) >= 3
+    assert sell.entry == 100.0
+    assert sell.stop == 101.1
+    assert (sell.entry - sell.take_profit) / (sell.stop - sell.entry) >= 3
+
 
 
 def test_result_command_accounting_uses_actual_exit_price(tmp_path) -> None:

@@ -91,13 +91,36 @@ def has_structure_shift(
     return candles[-1].close < min(candle.low for candle in prior)
 
 
-def has_fvg_after(candles: Sequence[Candle], start_index: int, direction: str) -> bool:
-    for index in range(max(start_index + 2, 2), len(candles)):
+def recent_structure_shift(
+    candles: Sequence[Candle],
+    direction: str,
+    after_index: int,
+    lookback: int = 5,
+    max_age: int = 8,
+) -> Optional[int]:
+    first = max(after_index + 1, len(candles) - max_age, lookback)
+    for index in range(len(candles) - 2, first - 1, -1):
+        prior = candles[index - lookback:index]
+        if direction == "buy" and candles[index].close > max(c.high for c in prior):
+            return index
+        if direction == "sell" and candles[index].close < min(c.low for c in prior):
+            return index
+    return None
+
+
+def recent_fvg_after(
+    candles: Sequence[Candle],
+    start_index: int,
+    direction: str,
+    max_age: int = 8,
+) -> Optional[tuple[int, float, float]]:
+    first = max(start_index + 1, len(candles) - max_age - 1, 2)
+    for index in range(len(candles) - 2, first - 1, -1):
         if direction == "buy" and candles[index].low > candles[index - 2].high:
-            return True
+            return index, candles[index - 2].high, candles[index].low
         if direction == "sell" and candles[index].high < candles[index - 2].low:
-            return True
-    return False
+            return index, candles[index].high, candles[index - 2].low
+    return None
 
 
 def analyze(
@@ -138,12 +161,20 @@ def analyze(
         sweep = recent_sweep(entry_5m, direction)
         if not (trend_ok and confirmation_ok and momentum_ok and sweep):
             continue
-        if not has_structure_shift(entry_5m, direction) or not has_fvg_after(
-            entry_5m, sweep[0], direction
-        ):
+        shift_index = recent_structure_shift(entry_5m, direction, sweep[0])
+        if shift_index is None:
+            continue
+        fvg = recent_fvg_after(entry_5m, shift_index, direction)
+        if fvg is None:
             continue
 
+        _, zone_low, zone_high = fvg
+        zone_midpoint = (zone_low + zone_high) / 2
+        retest = entry_5m[-1]
         if direction == "buy":
+            if not (retest.low <= zone_midpoint <= retest.close and retest.close > zone_low):
+                continue
+            entry = zone_midpoint
             stop = sweep[1] - 0.2 * volatility
             risk = entry - stop
             if risk <= 0:
@@ -154,9 +185,12 @@ def analyze(
                 entry,
                 stop,
                 entry + 3 * risk,
-                f"{trend_label} trend + 15m structure confirmation + 5m sweep/MSS/FVG",
+                f"{trend_label} trend + 15m confirmation + 5m sweep/MSS + FVG midpoint retest",
             )
 
+        if not (retest.high >= zone_midpoint >= retest.close and retest.close < zone_high):
+            continue
+        entry = zone_midpoint
         stop = sweep[1] + 0.2 * volatility
         risk = stop - entry
         if risk <= 0:
@@ -167,6 +201,6 @@ def analyze(
             entry,
             stop,
             entry - 3 * risk,
-            f"{trend_label} trend + 15m structure confirmation + 5m sweep/MSS/FVG",
+            f"{trend_label} trend + 15m confirmation + 5m sweep/MSS + FVG midpoint retest",
         )
     return None

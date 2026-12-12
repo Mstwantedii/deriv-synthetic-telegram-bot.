@@ -7,10 +7,10 @@ This bot reads Deriv synthetic-index candles and reports rule-based technical se
 The active-symbol list is filtered to:
 
 - Volatility 50 and 75
-- Volatility 10s, 25s, 50s, 75s, and 100s
+- Volatility 50s and 75s
 - Jump 50 and 75
 
-Volatility 10, 25, 100, 150s and Jump 10, 25, 100 are excluded. `/markets` shows which allowed markets Deriv currently exposes.
+Volatility 10, 25, 100, 10s, 25s, 100s, 150s and Jump 10, 25, 100 are excluded. `/markets` shows which allowed markets Deriv currently exposes.
 
 ## Telegram commands
 
@@ -22,7 +22,7 @@ Volatility 10, 25, 100, 150s and Jump 10, 25, 100 are excluded. `/markets` shows
 - `/result win SETUP_ID EXIT_PRICE` or `/result loss SETUP_ID EXIT_PRICE` computes the actual R multiple from the recorded entry and stop.
 - `/markets` lists supported active pairs; `/start` and `/help` show command help.
 
-The setup uses a 4-hour trend if 200 completed 4h candles are available; otherwise it falls back to 1-hour trend. Both require 200 trend candles. It then checks 15-minute trend/structure confirmation and a 5-minute liquidity sweep followed by structure shift and fair-value gap. Entries use a completed 5-minute close. A target is calculated at 3R from the stop; the bot cannot guarantee that market price will reach it, or account for spread, slippage, or execution.
+The setup uses a 4-hour trend if 200 completed 4h candles are available; otherwise it falls back to 1-hour trend. Both require 200 trend candles. It then checks 15-minute trend/structure confirmation and a 5-minute liquidity sweep followed by structure shift, fair-value gap, and a confirmed midpoint retest before issuing an entry. Entry, stop, and target are rounded to the market's quote precision; the target is kept at least 3R from the stop. This is still a technical setup, not a guarantee of execution or profit, and it cannot account for spread or slippage.
 
 The built-in result buttons assume a win reached the planned target (+3R) or a loss reached the stop (-1R). Use the actual-exit command to report realized R. Results persist locally in `trade-results.sqlite3`, which is ignored by Git.
 
