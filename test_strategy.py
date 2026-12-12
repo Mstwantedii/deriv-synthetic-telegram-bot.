@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from main import (
     ALLOWED_ALIASES,
     history_error,
@@ -9,6 +11,8 @@ from main import (
     snap_signal_to_market,
 )
 from main import SignalBot
+from backtest import exit_for_candle
+from performance import summarize_r
 from strategy import Candle, Signal, analyze, recent_fvg_after, recent_structure_shift, recent_sweep
 
 
@@ -185,7 +189,8 @@ def test_result_command_accounting_uses_actual_exit_price(tmp_path) -> None:
         "symbol": "R_75",
     }
     signal = Signal("buy", "R_75", 100.0, 98.0, 106.0, "test")
-    setup_id = bot.save_setup(123, market, signal)
+    setup_id, is_new = bot.save_setup(123, market, signal)
+    assert is_new
     sent = []
 
     async def capture_message(_session, _chat_id, text, _reply_markup=None):
@@ -200,6 +205,77 @@ def test_result_command_accounting_uses_actual_exit_price(tmp_path) -> None:
     assert row == ("win", 2.0)
     assert "2.00R" in sent[0]
     bot.db.close()
+
+
+def test_result_rejects_non_finite_exit_price(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "invalid-result.sqlite3")
+    market = {
+        "alias": "v75",
+        "display_name": "Volatility 75 Index",
+        "symbol": "R_75",
+    }
+    setup_id, _ = bot.save_setup(
+        123, market, Signal("buy", "R_75", 100.0, 98.0, 106.0, "test")
+    )
+    sent = []
+
+    async def capture_message(_session, _chat_id, text, _reply_markup=None):
+        sent.append(text)
+
+    bot.send_message = capture_message
+    asyncio.run(bot.record_result(None, 123, setup_id, "win", float("inf")))
+
+    assert "positive finite" in sent[0]
+    assert bot.db.execute(
+        "SELECT outcome FROM setups WHERE id = ?", (setup_id,)
+    ).fetchone()[0] is None
+    bot.db.close()
+
+
+def test_identical_completed_candle_setup_is_not_logged_twice(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "dedupe.sqlite3")
+    market = {
+        "alias": "v75",
+        "display_name": "Volatility 75 Index",
+        "symbol": "R_75",
+    }
+    signal = Signal("buy", "R_75", 100.0, 98.0, 106.0, "test", trigger_epoch=12345)
+
+    first_id, first_created = bot.save_setup(123, market, signal)
+    second_id, second_created = bot.save_setup(123, market, signal)
+
+    assert first_created
+    assert not second_created
+    assert second_id == first_id
+    assert bot.db.execute("SELECT COUNT(*) FROM setups").fetchone()[0] == 1
+    bot.db.close()
+
+
+def test_performance_summary_reports_expectancy_profit_factor_and_drawdown() -> None:
+    stats = summarize_r([3.0, -1.0, 2.0, -2.0, 0.0])
+
+    assert stats["trades"] == 5
+    assert stats["win_rate"] == 50
+    assert stats["net_r"] == 2
+    assert stats["expectancy_r"] == 0.4
+    assert stats["profit_factor"] == pytest.approx(1.6666666667)
+    assert stats["max_drawdown_r"] == 2
+
+
+def test_backtest_resolves_same_bar_stop_and_target_conservatively() -> None:
+    position = {
+        "direction": "buy",
+        "entry": 100.0,
+        "stop": 98.0,
+        "take_profit": 106.0,
+    }
+    candle = Candle(0, 100.0, 107.0, 97.0, 102.0)
+
+    result = exit_for_candle(position, candle)
+
+    assert result is not None
+    assert result["result"] == "loss"
+    assert result["realized_r"] == -1
 
 
 def test_scan_command_prompts_for_pair_or_scan_all(tmp_path) -> None:

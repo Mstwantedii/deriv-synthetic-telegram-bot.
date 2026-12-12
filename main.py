@@ -11,6 +11,7 @@ import aiohttp
 from dotenv import load_dotenv
 
 from deriv_client import DerivClient
+from performance import summarize_r
 from strategy import Candle, Signal, analyze
 
 
@@ -113,6 +114,7 @@ def snap_signal_to_market(signal: Signal, market: dict) -> Signal:
         float(target),
         signal.reason,
         signal.timeframe,
+        signal.trigger_epoch,
     )
 
 
@@ -175,8 +177,26 @@ class SignalBot:
                 target REAL NOT NULL,
                 created_at INTEGER NOT NULL,
                 outcome TEXT,
-                realized_r REAL
+                realized_r REAL,
+                trigger_epoch INTEGER NOT NULL DEFAULT 0,
+                result_source TEXT NOT NULL DEFAULT 'declared_hit'
             )
+        """)
+        columns = {
+            row[1] for row in self.db.execute("PRAGMA table_info(setups)").fetchall()
+        }
+        if "trigger_epoch" not in columns:
+            self.db.execute(
+                "ALTER TABLE setups ADD COLUMN trigger_epoch INTEGER NOT NULL DEFAULT 0"
+            )
+        if "result_source" not in columns:
+            self.db.execute(
+                "ALTER TABLE setups ADD COLUMN result_source TEXT NOT NULL DEFAULT 'declared_hit'"
+            )
+        self.db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS unique_setup_trigger
+            ON setups (chat_id, alias, direction, trigger_epoch)
+            WHERE trigger_epoch > 0
         """)
         self.db.commit()
 
@@ -305,11 +325,19 @@ class SignalBot:
             secondary_trend,
         ), trend_label, ""
 
-    def save_setup(self, chat_id: int, market: dict, signal: Signal) -> int:
+    def save_setup(self, chat_id: int, market: dict, signal: Signal) -> tuple[int, bool]:
+        if signal.trigger_epoch > 0:
+            existing = self.db.execute(
+                """SELECT id FROM setups
+                   WHERE chat_id = ? AND alias = ? AND direction = ? AND trigger_epoch = ?""",
+                (chat_id, market["alias"], signal.direction, signal.trigger_epoch),
+            ).fetchone()
+            if existing:
+                return int(existing[0]), False
         cursor = self.db.execute(
             """INSERT INTO setups
-               (chat_id, alias, display_name, direction, entry, stop, target, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (chat_id, alias, display_name, direction, entry, stop, target, created_at, trigger_epoch)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 chat_id,
                 market["alias"],
@@ -319,10 +347,11 @@ class SignalBot:
                 signal.stop,
                 signal.take_profit,
                 int(time.time()),
+                signal.trigger_epoch,
             ),
         )
         self.db.commit()
-        return int(cursor.lastrowid)
+        return int(cursor.lastrowid), True
 
     async def report_setup(
         self,
@@ -352,7 +381,14 @@ class SignalBot:
                 f"{market['display_name']}: price tick rounding removed the valid risk distance; no setup issued.",
             )
             return
-        setup_id = self.save_setup(chat_id, market, signal)
+        setup_id, is_new = self.save_setup(chat_id, market, signal)
+        if not is_new:
+            await self.send_message(
+                session,
+                chat_id,
+                f"This same {signal.timeframe} setup was already logged as #{setup_id}; duplicate alert suppressed.",
+            )
+            return
         await self.send_message(
             session,
             chat_id,
@@ -441,32 +477,58 @@ class SignalBot:
             (chat_id,),
         ).fetchall()
 
+    def performance_text(self, chat_id: int) -> str:
+        rows = self.db.execute(
+            """SELECT outcome, realized_r, result_source FROM setups
+               WHERE chat_id = ? AND outcome IS NOT NULL
+               ORDER BY created_at, id""",
+            (chat_id,),
+        ).fetchall()
+        actual = summarize_r(
+            realized_r for _, realized_r, source in rows
+            if source == "actual_exit" and realized_r is not None
+        )
+        declared = summarize_r(
+            realized_r for _, realized_r, source in rows
+            if source == "declared_hit" and realized_r is not None
+        )
+
+        def line(label: str, stats: dict) -> str:
+            win_rate = "n/a" if stats["win_rate"] is None else f"{stats['win_rate']:.1f}%"
+            expectancy = "n/a" if stats["expectancy_r"] is None else f"{stats['expectancy_r']:+.2f}R"
+            profit_factor = (
+                "n/a" if stats["profit_factor"] is None else f"{stats['profit_factor']:.2f}"
+            )
+            return (
+                f"{label} (n={stats['trades']}): {stats['wins']}W/"
+                f"{stats['losses']}L/{stats['breakeven']}BE; win rate {win_rate}; "
+                f"expectancy {expectancy}; net {stats['net_r']:+.2f}R; "
+                f"profit factor {profit_factor}; max drawdown {stats['max_drawdown_r']:.2f}R"
+            )
+
+        return (
+            "Performance log (small samples are not predictive):\n"
+            + line("Actual exit prices", actual)
+            + "\n"
+            + line("Declared TP/SL hits", declared)
+        )
+
     async def show_result_options(
         self,
         session: aiohttp.ClientSession,
         chat_id: int,
     ) -> None:
         setups = self.open_setups(chat_id)
+        text = self.performance_text(chat_id)
         if not setups:
-            summary = self.db.execute(
-                """SELECT
-                       SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END),
-                       COALESCE(SUM(realized_r), 0)
-                   FROM setups WHERE chat_id = ? AND outcome IS NOT NULL""",
-                (chat_id,),
-            ).fetchone()
-            wins, losses, net_r = (summary[0] or 0, summary[1] or 0, summary[2] or 0)
-            await self.send_message(
-                session,
-                chat_id,
-                f"No open setups to record.\nResults: {wins} wins, {losses} losses; "
-                f"net {net_r:+.2f}R (based on recorded outcomes).",
-            )
+            await self.send_message(session, chat_id, text + "\nNo open setups to record.")
             return
         rows = [[(f"#{row[0]} {row[1]} {row[2].upper()}", f"result:choose:{row[0]}")] for row in setups]
         await self.send_message(
-            session, chat_id, "Which setup outcome do you want to record?", make_keyboard(rows)
+            session,
+            chat_id,
+            text + "\n\nChoose an open setup to record its outcome:",
+            make_keyboard(rows),
         )
 
     async def record_result(
@@ -485,11 +547,14 @@ class SignalBot:
         if row is None:
             await self.send_message(session, chat_id, "Setup not found for this chat.")
             return
-        direction, entry, stop, target, existing = row
+        direction, entry, stop, _target, existing = row
         if existing:
             await self.send_message(session, chat_id, f"Setup #{setup_id} already has result: {existing}.")
             return
         risk = abs(entry - stop)
+        if exit_price is not None and (not math.isfinite(exit_price) or exit_price <= 0):
+            await self.send_message(session, chat_id, "Exit price must be a positive finite number.")
+            return
         if exit_price is not None and risk > 0:
             realized_r = ((exit_price - entry) if direction == "buy" else (entry - exit_price)) / risk
             outcome = "win" if realized_r > 0 else "loss" if realized_r < 0 else "breakeven"
@@ -498,26 +563,24 @@ class SignalBot:
             realized_r = 3.0 if outcome == "win" else -1.0
             basis = "assumed target hit" if outcome == "win" else "assumed stop hit"
         self.db.execute(
-            "UPDATE setups SET outcome = ?, realized_r = ? WHERE id = ? AND chat_id = ?",
-            (outcome, realized_r, setup_id, chat_id),
+            """UPDATE setups SET outcome = ?, realized_r = ?, result_source = ?
+               WHERE id = ? AND chat_id = ?""",
+            (
+                outcome,
+                realized_r,
+                "actual_exit" if exit_price is not None else "declared_hit",
+                setup_id,
+                chat_id,
+            ),
         )
         self.db.commit()
-        summary = self.db.execute(
-            """SELECT
-                   SUM(CASE WHEN outcome = 'win' THEN 1 ELSE 0 END),
-                   SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END),
-                   COALESCE(SUM(realized_r), 0)
-               FROM setups WHERE chat_id = ? AND outcome IS NOT NULL""",
-            (chat_id,),
-        ).fetchone()
-        wins, losses, net_r = (summary[0] or 0, summary[1] or 0, summary[2] or 0)
         await self.send_message(
             session,
             chat_id,
             f"Recorded setup #{setup_id}: {outcome.upper()} ({realized_r:+.2f}R; {basis}).\n"
-            f"Totals: {wins} wins, {losses} losses; net {net_r:+.2f}R.\n"
-            "Wins/losses selected by button assume the planned TP/SL was reached. "
-            "Use /result win ID EXIT_PRICE or /result loss ID EXIT_PRICE for actual R.",
+            + self.performance_text(chat_id)
+            + "\nButtons assume exact TP/SL fills; use /result win ID EXIT_PRICE or "
+            "/result loss ID EXIT_PRICE to log your actual exit.",
         )
 
     async def handle_command(

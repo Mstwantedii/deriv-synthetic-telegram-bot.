@@ -24,7 +24,7 @@ Volatility 10, 25, 100, 10s, 25s, 100s, 150s and Jump 10, 25, 100 are excluded. 
 
 The setup uses a 4-hour trend if 200 completed 4h candles are available; when 200 completed 1h candles are also available, both trends must agree. Otherwise it falls back to a 1-hour trend with 200 completed candles. It then checks fresh, consecutive 15-minute and 5-minute candles, 15-minute trend/structure confirmation, and a 5-minute liquidity sweep followed by structure shift, fair-value gap, and a confirmed midpoint retest before issuing an entry. Stale, malformed, or gapped recent data is rejected instead of guessed. Entry, stop, and target are rounded to the market's quote precision; the target is kept at least 3R from the stop. This remains a technical setup, not a guarantee of execution or profit, and it cannot account for spread or slippage.
 
-The built-in result buttons assume a win reached the planned target (+3R) or a loss reached the stop (-1R). Use the actual-exit command to report realized R. Results persist locally in `trade-results.sqlite3`, which is ignored by Git.
+Repeated `/setup` requests for the same market, direction, and completed 5m trigger candle are logged once. The `/result` report separates actual exit-price results from button-declared target/stop hits and shows sample count, win rate, expectancy, net R, profit factor, and maximum drawdown. Use actual exit prices for evidence; button-selected outcomes assume exact target/stop fills. Results persist locally in `trade-results.sqlite3`, which is ignored by Git.
 
 ## Run in Codespaces
 
@@ -45,4 +45,4 @@ python backtest.py --symbol 1HZ75V --count 15000
 pytest -q
 ```
 
-Backtests are historical estimates only; confirm data availability and verify strategy performance over a large sample before risking money.
+Backtests use complete resampled candles, treat same-candle stop/target ambiguity as a stop first, and report expectancy, profit factor, and drawdown. They do not model spread, slippage, or all execution details. Backtests are historical estimates only; confirm data availability and verify strategy performance over a large out-of-sample sample before risking money.

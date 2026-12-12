@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 import json
+import time
 
 from deriv_client import DerivClient
+from performance import summarize_r
 from strategy import Candle, analyze
 
 
@@ -11,19 +13,54 @@ def resample(candles: list[Candle], seconds: int) -> list[Candle]:
     for candle in candles:
         bucket = candle.epoch - candle.epoch % seconds
         if bucket not in grouped:
-            grouped[bucket] = [candle.open, candle.high, candle.low, candle.close, bucket]
+            grouped[bucket] = [candle.open, candle.high, candle.low, candle.close, bucket, 1]
         else:
             item = grouped[bucket]
             item[1] = max(item[1], candle.high)
             item[2] = min(item[2], candle.low)
             item[3] = candle.close
-    return [Candle(epoch=item[4], open=item[0], high=item[1], low=item[2], close=item[3])
-            for _, item in sorted(grouped.items())]
+            item[5] += 1
+    expected_bars = seconds // 300
+    return [
+        Candle(epoch=item[4], open=item[0], high=item[1], low=item[2], close=item[3])
+        for _, item in sorted(grouped.items())
+        if item[5] == expected_bars
+    ]
+
+
+def exit_for_candle(position: dict, candle: Candle) -> dict | None:
+    if position["direction"] == "buy":
+        stopped = candle.low <= position["stop"]
+        targeted = candle.high >= position["take_profit"]
+        if stopped:
+            exit_price = min(candle.open, position["stop"])
+        elif targeted:
+            exit_price = max(candle.open, position["take_profit"])
+        else:
+            return None
+        realized_r = (exit_price - position["entry"]) / (position["entry"] - position["stop"])
+    else:
+        stopped = candle.high >= position["stop"]
+        targeted = candle.low <= position["take_profit"]
+        if stopped:
+            exit_price = max(candle.open, position["stop"])
+        elif targeted:
+            exit_price = min(candle.open, position["take_profit"])
+        else:
+            return None
+        realized_r = (position["entry"] - exit_price) / (position["stop"] - position["entry"])
+    return {
+        "result": "win" if realized_r > 0 else "loss",
+        "exit_price": exit_price,
+        "realized_r": realized_r,
+    }
 
 
 async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
     client = DerivClient(app_id, lambda *args: None)
     candles_5m = await client.get_candles(symbol, 300, count)
+    now = time.time()
+    candles_5m = [candle for candle in candles_5m if candle.epoch + 300 <= now]
     candles_15m = resample(candles_5m, 900)
     candles_1h = resample(candles_5m, 3600)
     candles_4h = resample(candles_5m, 14400)
@@ -32,24 +69,10 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
 
     for index, current in enumerate(candles_5m):
         if active is not None:
-            if active["direction"] == "buy":
-                if current.low <= active["stop"]:
-                    active["result"] = "loss"
-                    trades.append(active)
-                    active = None
-                elif current.high >= active["take_profit"]:
-                    active["result"] = "win"
-                    trades.append(active)
-                    active = None
-            else:
-                if current.high >= active["stop"]:
-                    active["result"] = "loss"
-                    trades.append(active)
-                    active = None
-                elif current.low <= active["take_profit"]:
-                    active["result"] = "win"
-                    trades.append(active)
-                    active = None
+            result = exit_for_candle(active, current)
+            if result:
+                trades.append({**active, **result})
+                active = None
             continue
 
         epoch = current.epoch
@@ -80,16 +103,23 @@ async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
                 "stop": signal.stop,
                 "take_profit": signal.take_profit,
             }
+            result = exit_for_candle(active, current)
+            if result:
+                trades.append({**active, **result})
+                active = None
 
-    wins = sum(1 for trade in trades if trade["result"] == "win")
-    losses = sum(1 for trade in trades if trade["result"] == "loss")
+    stats = summarize_r(trade["realized_r"] for trade in trades)
     return {
         "symbol": symbol,
         "closed_trades": len(trades),
-        "wins": wins,
-        "losses": losses,
-        "win_rate": round(wins / len(trades) * 100, 2) if trades else 0,
-        "net_r": round(wins * 3 - losses, 2),
+        "wins": stats["wins"],
+        "losses": stats["losses"],
+        "breakeven": stats["breakeven"],
+        "win_rate": round(stats["win_rate"], 2) if stats["win_rate"] is not None else None,
+        "expectancy_r": round(stats["expectancy_r"], 4) if stats["expectancy_r"] is not None else None,
+        "profit_factor": round(stats["profit_factor"], 4) if stats["profit_factor"] is not None else None,
+        "max_drawdown_r": round(stats["max_drawdown_r"], 4),
+        "net_r": round(stats["net_r"], 4),
         "trades": trades,
     }
 

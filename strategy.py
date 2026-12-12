@@ -21,6 +21,7 @@ class Signal:
     take_profit: float
     reason: str
     timeframe: str = "5m"
+    trigger_epoch: int = 0
 
 
 def ema(values: Sequence[float], period: int) -> Optional[float]:
@@ -202,6 +203,7 @@ def analyze(
                 stop,
                 entry + 3 * risk,
                 f"{trend_label} trend + 15m confirmation + 5m sweep/MSS + FVG midpoint retest",
+                trigger_epoch=entry_5m[-1].epoch,
             )
 
         if not (retest.high >= zone_midpoint >= retest.close and retest.close < zone_high):
@@ -218,5 +220,6 @@ def analyze(
             stop,
             entry - 3 * risk,
             f"{trend_label} trend + 15m confirmation + 5m sweep/MSS + FVG midpoint retest",
+            trigger_epoch=entry_5m[-1].epoch,
         )
     return None
