@@ -3,6 +3,7 @@ import time
 
 import pytest
 
+import main
 from main import (
     ALLOWED_ALIASES,
     FALLBACK_MARKETS,
@@ -303,6 +304,19 @@ def test_non_numeric_deriv_app_id_falls_back_to_public_id() -> None:
 
     assert client.app_id == "1089"
     assert client.app_id_was_invalid
+
+
+def test_status_configuration_message_identifies_non_numeric_app_id(monkeypatch) -> None:
+    monkeypatch.setattr(main, "CONFIGURED_APP_ID", "not-a-numeric-id")
+    monkeypatch.setattr(main, "APP_ID_CONFIG_WARNING", True)
+    monkeypatch.setattr(main, "APP_ID", "1089")
+
+    message = main.app_id_configuration_message()
+
+    assert "not numeric" in message
+    assert "fallback app ID 1089" in message
+    assert "account API token" in message
+    assert "not-a-numeric-id" not in message
 
 
 def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path) -> None:

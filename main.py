@@ -42,6 +42,21 @@ FALLBACK_MARKETS = [
 SCAN_ALL_KEY = "scan:all"
 
 
+def app_id_configuration_message() -> str:
+    if APP_ID_CONFIG_WARNING:
+        return (
+            "DERIV_APP_ID is not numeric; using fallback app ID 1089. "
+            "Set a numeric app ID from your registered Deriv application in .env. "
+            "Do not put an account API token here."
+        )
+    if not CONFIGURED_APP_ID:
+        return (
+            "DERIV_APP_ID is blank; using fallback app ID 1089. "
+            "Set a numeric app ID from your registered Deriv application in .env."
+        )
+    return f"Using configured Deriv app ID {APP_ID}."
+
+
 def normalize(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
@@ -401,6 +416,7 @@ class SignalBot:
             chat_id,
             f"Monitoring: {'ON' if enabled else 'OFF'}.\n"
             f"Automatic scan interval: {MONITOR_INTERVAL_SECONDS // 60} minute(s).\n"
+            f"{app_id_configuration_message()}\n"
             f"{feed_status}\n"
             "Monitoring needs this bot process and a working Deriv candle connection.",
             self.monitoring_keyboard(enabled),
@@ -777,7 +793,7 @@ class SignalBot:
                 chat_id,
                 f"Monitoring is ON. I’m starting a 15m-only scan now, then checking every "
                 f"{MONITOR_INTERVAL_SECONDS // 60} minute(s) for new confirmed setups. "
-                f"The bot uses Deriv app ID {APP_ID}. It needs completed candles from Deriv.\n"
+                f"{app_id_configuration_message()} It needs completed candles from Deriv.\n"
                 "Use /end to stop automatic scans or /status to check the feed.",
                 self.monitoring_keyboard(True),
             )
