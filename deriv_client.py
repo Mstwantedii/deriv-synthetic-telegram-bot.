@@ -1,10 +1,16 @@
 import asyncio
 import json
+import re
 from typing import Callable
+from urllib.parse import quote
 
 import websockets
 
 from strategy import Candle
+
+
+def is_valid_app_id(app_id: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", app_id))
 
 
 class DerivClient:
@@ -14,7 +20,7 @@ class DerivClient:
     )
 
     def __init__(self, app_id: str, on_candle: Callable[[str, int, Candle], None]):
-        self.app_id = app_id if app_id.isdecimal() else "1089"
+        self.app_id = app_id if is_valid_app_id(app_id) else "1089"
         self.app_id_was_invalid = app_id != self.app_id
         self.on_candle = on_candle
         self._counter = 0
@@ -24,7 +30,7 @@ class DerivClient:
         for endpoint in self.ENDPOINTS:
             try:
                 return await websockets.connect(
-                    f"{endpoint}?app_id={self.app_id}",
+                    f"{endpoint}?app_id={quote(self.app_id, safe='')}",
                     open_timeout=6,
                     close_timeout=5,
                     ping_interval=20,

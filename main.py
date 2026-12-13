@@ -10,7 +10,7 @@ from pathlib import Path
 import aiohttp
 from dotenv import load_dotenv
 
-from deriv_client import DerivClient
+from deriv_client import DerivClient, is_valid_app_id
 from performance import summarize_r
 from strategy import Candle, Signal, analyze
 
@@ -19,8 +19,8 @@ load_dotenv(override=True)
 
 DEFAULT_APP_ID = "1089"
 CONFIGURED_APP_ID = os.getenv("DERIV_APP_ID", "").strip()
-APP_ID = CONFIGURED_APP_ID if CONFIGURED_APP_ID.isdecimal() else DEFAULT_APP_ID
-APP_ID_CONFIG_WARNING = bool(CONFIGURED_APP_ID and not CONFIGURED_APP_ID.isdecimal())
+APP_ID = CONFIGURED_APP_ID if is_valid_app_id(CONFIGURED_APP_ID) else DEFAULT_APP_ID
+APP_ID_CONFIG_WARNING = bool(CONFIGURED_APP_ID and not is_valid_app_id(CONFIGURED_APP_ID))
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 DATABASE_PATH = Path(os.getenv("RESULTS_DATABASE", "trade-results.sqlite3"))
@@ -45,14 +45,14 @@ SCAN_ALL_KEY = "scan:all"
 def app_id_configuration_message() -> str:
     if APP_ID_CONFIG_WARNING:
         return (
-            "DERIV_APP_ID is not numeric; using fallback app ID 1089. "
-            "Set a numeric app ID from your registered Deriv application in .env. "
+            "DERIV_APP_ID has an invalid format; using fallback app ID 1089. "
+            "Set the App ID shown for your registered Deriv application in .env. "
             "Do not put an account API token here."
         )
     if not CONFIGURED_APP_ID:
         return (
             "DERIV_APP_ID is blank; using fallback app ID 1089. "
-            "Set a numeric app ID from your registered Deriv application in .env."
+            "Set the App ID shown for your registered Deriv application in .env."
         )
     return f"Using configured Deriv app ID {APP_ID}."
 
@@ -1054,7 +1054,7 @@ class SignalBot:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is empty; set it in .env.")
         if APP_ID_CONFIG_WARNING:
             print(
-                "DERIV_APP_ID must be numeric; ignoring its value and using public app ID 1089. "
+                "DERIV_APP_ID has an invalid format; ignoring its value and using app ID 1089. "
                 "Do not put a Deriv account API token in DERIV_APP_ID."
             )
         print("Starting Deriv setup bot.")

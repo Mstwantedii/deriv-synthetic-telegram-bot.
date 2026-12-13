@@ -299,24 +299,40 @@ def test_deriv_client_tries_secondary_websocket_endpoint(monkeypatch) -> None:
     assert "ws.binaryws.com" in calls[1]
 
 
-def test_non_numeric_deriv_app_id_falls_back_to_public_id() -> None:
-    client = DerivClient("looks-like-an-account-token", lambda *_: None)
+def test_alphanumeric_deriv_app_id_is_preserved() -> None:
+    app_id = "AbC123xyz789"
+    client = DerivClient(app_id, lambda *_: None)
 
-    assert client.app_id == "1089"
-    assert client.app_id_was_invalid
+    assert client.app_id == app_id
+    assert not client.app_id_was_invalid
 
 
 def test_status_configuration_message_identifies_non_numeric_app_id(monkeypatch) -> None:
-    monkeypatch.setattr(main, "CONFIGURED_APP_ID", "not-a-numeric-id")
+    monkeypatch.setattr(main, "CONFIGURED_APP_ID", "bad/id")
     monkeypatch.setattr(main, "APP_ID_CONFIG_WARNING", True)
     monkeypatch.setattr(main, "APP_ID", "1089")
 
     message = main.app_id_configuration_message()
 
-    assert "not numeric" in message
+    assert "invalid format" in message
     assert "fallback app ID 1089" in message
     assert "account API token" in message
-    assert "not-a-numeric-id" not in message
+    assert "bad/id" not in message
+
+
+def test_deriv_client_passes_alphanumeric_app_id_to_websocket(monkeypatch) -> None:
+    calls = []
+
+    async def connect(url, **_kwargs):
+        calls.append(url)
+        return object()
+
+    monkeypatch.setattr("deriv_client.websockets.connect", connect)
+    client = DerivClient("AbC123xyz789", lambda *_: None)
+
+    asyncio.run(client.connect())
+
+    assert "app_id=AbC123xyz789" in calls[0]
 
 
 def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path) -> None:
