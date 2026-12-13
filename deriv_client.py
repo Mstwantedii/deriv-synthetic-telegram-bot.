@@ -132,3 +132,11 @@ class DerivClient:
     def _next_id(self) -> int:
         self._counter += 1
         return self._counter
+async def _connect_public(self):
+    from websockets.asyncio.client import connect
+    return await connect(
+        "wss://api.derivws.com/trading/v1/options/ws/public",
+        max_size=None,
+    )
+
+DerivClient.connect = _connect_public
