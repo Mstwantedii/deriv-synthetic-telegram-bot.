@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import time
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from dotenv import load_dotenv
 
 from deriv_client import DerivClient, is_valid_app_id
 from performance import summarize_r
-from strategy import Candle, Signal, analyze
+from strategy import Candle, Signal, analyze_with_reason
 
 
 load_dotenv(override=True)
@@ -45,16 +46,10 @@ SCAN_ALL_KEY = "scan:all"
 def app_id_configuration_message() -> str:
     if APP_ID_CONFIG_WARNING:
         return (
-            "DERIV_APP_ID has an invalid format; using fallback app ID 1089. "
-            "Set the App ID shown for your registered Deriv application in .env. "
+            "DERIV_APP_ID has an invalid format; the public market-data endpoint does not use it. "
             "Do not put an account API token here."
         )
-    if not CONFIGURED_APP_ID:
-        return (
-            "DERIV_APP_ID is blank; using fallback app ID 1089. "
-            "Set the App ID shown for your registered Deriv application in .env."
-        )
-    return f"Using configured Deriv app ID {APP_ID}."
+    return "The public Deriv market-data endpoint does not use DERIV_APP_ID."
 
 
 def normalize(value: str) -> str:
@@ -175,15 +170,23 @@ def signal_keyboard(markets: list[dict]) -> dict | None:
 
 
 def format_signal(signal: Signal, market: dict) -> str:
+    if signal.trigger_epoch > 0:
+        confirmed_at = datetime.fromtimestamp(signal.trigger_epoch + 900, timezone.utc)
+        confirmation = f"{confirmed_at:%Y-%m-%d %H:%M UTC}"
+    else:
+        confirmation = "unavailable"
     return (
         f"{market['display_name']} — {signal.direction.upper()} setup\n"
-        f"Entry: {format_price(signal.entry, market)} (confirmed 15m FVG midpoint retest)\n"
+        f"Entry reference: {format_price(signal.entry, market)} (15m FVG midpoint)\n"
         f"Stop: {format_price(signal.stop, market)}\n"
         f"Target (3R): {format_price(signal.take_profit, market)}\n"
-        f"Planned reward:risk: at least 3:1 after price-tick rounding, before spread/slippage\n"
+        "Planned reward:risk: at least 3:1 at configured precision, before spread/slippage\n"
         "Timeframe: completed 15m candles only\n"
+        f"Confirmation candle closed: {confirmation}\n"
         f"Conditions: {signal.reason}\n"
-        "Signals are not guarantees; no trade was placed."
+        "The reference may no longer be available. Check the current bid/ask, spread and "
+        "broker price precision; "
+        "a different fill changes the risk/reward. Setups are not guarantees; no trade was placed."
     )
 
 
@@ -310,7 +313,8 @@ class SignalBot:
         issue = history_error(candles, 900, 200, now)
         if issue:
             return None, "", f"Unreliable 15m data: {issue}"
-        return analyze(market["symbol"], candles), "15m", ""
+        signal, reason = analyze_with_reason(market["symbol"], candles)
+        return signal, reason, ""
 
     def save_setup(self, chat_id: int, market: dict, signal: Signal) -> tuple[int, bool]:
         if signal.trigger_epoch > 0:
@@ -474,8 +478,8 @@ class SignalBot:
     ) -> None:
         markets = await self.load_markets()
         async def scan(market: dict) -> tuple[dict, Signal | None, str, str]:
-            signal, trend_label, error = await self.get_setup(market)
-            return market, signal, trend_label, error
+            signal, reason, error = await self.get_setup(market)
+            return market, signal, reason, error
 
         results = await asyncio.gather(*(scan(market) for market in markets))
         if not self.monitoring_enabled(chat_id):
@@ -483,7 +487,7 @@ class SignalBot:
         found = []
         already_logged = False
         errors = []
-        for market, signal, trend_label, error in results:
+        for market, signal, reason, error in results:
             if error:
                 errors.append(f"{market['alias']}: {error}")
                 continue
@@ -495,13 +499,13 @@ class SignalBot:
                 continue
             setup_id, is_new = self.save_setup(chat_id, market, signal)
             if is_new:
-                found.append((market, signal, trend_label, setup_id))
+                found.append((market, signal, setup_id))
             else:
                 already_logged = True
 
         if found:
             self.clear_monitor_error(chat_id)
-            for market, signal, trend_label, setup_id in found:
+            for market, signal, setup_id in found:
                 await self.send_message(
                     session,
                     chat_id,
@@ -550,7 +554,7 @@ class SignalBot:
         chat_id: int,
         market: dict,
     ) -> None:
-        signal, trend_label, error = await self.get_setup(market)
+        signal, reason, error = await self.get_setup(market)
         if error:
             await self.send_message(session, chat_id, f"{market['display_name']}: {error}.")
             return
@@ -559,7 +563,8 @@ class SignalBot:
                 session,
                 chat_id,
                 f"{market['display_name']}: no valid 15m setup. "
-                "The full 15m criteria were not all confirmed, so no entry is recommended.",
+                f"First unmet condition in each direction: {reason}. "
+                "No entry is recommended.",
             )
             return
         try:
@@ -618,17 +623,19 @@ class SignalBot:
 
         async def scan_one(market: dict) -> tuple[dict, Signal | None, str, str]:
             async with semaphore:
-                signal, trend_label, error = await self.get_setup(market)
-            return market, signal, trend_label, error
+                signal, reason, error = await self.get_setup(market)
+            return market, signal, reason, error
 
         results = await asyncio.gather(*(scan_one(market) for market in markets))
         lines = []
         found = []
-        for market, signal, trend_label, error in results:
+        has_errors = False
+        for market, signal, reason, error in results:
             if error:
+                has_errors = True
                 lines.append(f"{market['alias']}: data unavailable ({error})")
             elif signal is None:
-                lines.append(f"{market['alias']}: no setup")
+                lines.append(f"{market['alias']}: no setup ({reason})")
             else:
                 try:
                     signal = snap_signal_to_market(signal, market)
@@ -638,7 +645,7 @@ class SignalBot:
                 found.append(market)
                 lines.append(
                     f"{market['alias']}: {signal.direction.upper()} "
-                    f"entry {format_price(signal.entry, market)}, "
+                    f"entry reference {format_price(signal.entry, market)}, "
                     f"SL {format_price(signal.stop, market)}, "
                     f"TP {format_price(signal.take_profit, market)} (3R)"
                 )
@@ -649,14 +656,17 @@ class SignalBot:
             await self.send_message(
                 session,
                 chat_id,
-                text + "\n\nValid setup found. Choose a pair to refresh the full 15m entry plan.",
+                text + "\n\nEntry references may no longer be available; check the current bid/ask "
+                "and spread. Choose a pair to refresh the full 15m entry plan.",
                 signal_keyboard(found),
             )
         else:
             await self.send_message(
                 session,
                 chat_id,
-                text + "\n\nNo valid setup found. No entry is recommended. "
+                text + ("\n\nSome markets could not be checked. " if has_errors else
+                        "\n\nNo valid setup found. ")
+                + "No entry is recommended. "
                 "Choose a pair for a fresh 15m-only check?",
                 make_keyboard([[("Yes — choose pair", "setup:choose"), ("No", "dismiss")]]),
             )
@@ -1054,7 +1064,7 @@ class SignalBot:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is empty; set it in .env.")
         if APP_ID_CONFIG_WARNING:
             print(
-                "DERIV_APP_ID has an invalid format; ignoring its value and using app ID 1089. "
+                "DERIV_APP_ID has an invalid format; the public market-data endpoint does not use it. "
                 "Do not put a Deriv account API token in DERIV_APP_ID."
             )
         print("Starting Deriv setup bot.")

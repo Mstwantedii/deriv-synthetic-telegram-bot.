@@ -128,8 +128,16 @@ def analyze(
     symbol: str,
     candles_15m: Sequence[Candle],
 ) -> Optional[Signal]:
+    signal, _ = analyze_with_reason(symbol, candles_15m)
+    return signal
+
+
+def analyze_with_reason(
+    symbol: str,
+    candles_15m: Sequence[Candle],
+) -> tuple[Optional[Signal], str]:
     if len(candles_15m) < 200:
-        return None
+        return None, "insufficient 15m candles"
 
     closes = [candle.close for candle in candles_15m]
     ema50 = ema(closes, 50)
@@ -137,23 +145,33 @@ def analyze(
     momentum = rsi(closes)
     volatility = atr(candles_15m)
     if None in (ema50, ema200, momentum, volatility):
-        return None
+        return None, "indicators unavailable"
 
     trend_up = ema50 > ema200 and closes[-1] > ema50
     trend_down = ema50 < ema200 and closes[-1] < ema50
 
+    rejected = []
     for direction, trend_ok, momentum_ok in (
         ("buy", trend_up, momentum > 50),
         ("sell", trend_down, momentum < 50),
     ):
+        if not trend_ok:
+            rejected.append(f"{direction}: EMA trend not aligned")
+            continue
+        if not momentum_ok:
+            rejected.append(f"{direction}: RSI momentum not aligned")
+            continue
         sweep = recent_sweep(candles_15m, direction)
-        if not (trend_ok and momentum_ok and sweep):
+        if sweep is None:
+            rejected.append(f"{direction}: no recent liquidity sweep")
             continue
         shift_index = recent_structure_shift(candles_15m, direction, sweep[0])
         if shift_index is None:
+            rejected.append(f"{direction}: no structure shift after sweep")
             continue
         fvg = recent_fvg_after(candles_15m, shift_index, direction)
         if fvg is None:
+            rejected.append(f"{direction}: no fair-value gap after shift")
             continue
 
         _, zone_low, zone_high = fvg
@@ -161,11 +179,13 @@ def analyze(
         retest = candles_15m[-1]
         if direction == "buy":
             if not (retest.low <= zone_midpoint <= retest.close and retest.close > zone_low):
+                rejected.append(f"{direction}: latest candle did not confirm midpoint retest")
                 continue
             entry = zone_midpoint
             stop = sweep[1] - 0.2 * volatility
             risk = entry - stop
             if risk <= 0:
+                rejected.append(f"{direction}: invalid stop distance")
                 continue
             return Signal(
                 "buy",
@@ -176,14 +196,16 @@ def analyze(
                 "15m EMA trend + RSI momentum + liquidity sweep + structure shift + FVG midpoint retest",
                 timeframe="15m",
                 trigger_epoch=candles_15m[-1].epoch,
-            )
+            ), ""
 
         if not (retest.high >= zone_midpoint >= retest.close and retest.close < zone_high):
+            rejected.append(f"{direction}: latest candle did not confirm midpoint retest")
             continue
         entry = zone_midpoint
         stop = sweep[1] + 0.2 * volatility
         risk = stop - entry
         if risk <= 0:
+            rejected.append(f"{direction}: invalid stop distance")
             continue
         return Signal(
             "sell",
@@ -194,5 +216,5 @@ def analyze(
             "15m EMA trend + RSI momentum + liquidity sweep + structure shift + FVG midpoint retest",
             timeframe="15m",
             trigger_epoch=candles_15m[-1].epoch,
-        )
-    return None
+        ), ""
+    return None, "; ".join(rejected)

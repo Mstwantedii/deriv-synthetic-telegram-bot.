@@ -7,6 +7,7 @@ import main
 from main import (
     ALLOWED_ALIASES,
     FALLBACK_MARKETS,
+    format_signal,
     history_error,
     market_alias,
     market_decimals,
@@ -17,7 +18,10 @@ from main import SignalBot
 from backtest import exit_for_candle
 from deriv_client import DerivClient
 from performance import summarize_r
-from strategy import Candle, Signal, analyze, recent_fvg_after, recent_structure_shift, recent_sweep
+from strategy import (
+    Candle, Signal, analyze, analyze_with_reason, recent_fvg_after,
+    recent_structure_shift, recent_sweep,
+)
 
 
 def rising_candles(count: int, step: float = 0.02) -> list[Candle]:
@@ -89,6 +93,30 @@ def test_15m_setup_requires_sweep_shift_and_fvg_retest() -> None:
     assert shift is not None
     fvg = recent_fvg_after(candles, shift, "buy")
     assert fvg is not None and fvg[0] < len(candles) - 1
+
+
+def test_no_setup_explains_first_unmet_condition_for_each_direction() -> None:
+    signal, reason = analyze_with_reason("R_75", rising_candles(240))
+    assert signal is None
+    assert "buy: no recent liquidity sweep" in reason
+    assert "sell: EMA trend not aligned" in reason
+
+    candles = bullish_15m_setup()
+    last = candles[-1]
+    candles[-1] = Candle(last.epoch, 105.4, 105.6, 105.3, 105.5)
+    signal, reason = analyze_with_reason("R_75", candles)
+    assert signal is None
+    assert "buy: latest candle did not confirm midpoint retest" in reason
+
+
+def test_setup_alert_labels_reference_and_confirmation_time() -> None:
+    signal = Signal("buy", "R_75", 100, 98, 106, "test", trigger_epoch=900)
+    text = format_signal(signal, FALLBACK_MARKETS[1])
+
+    assert "Entry reference:" in text
+    assert "1970-01-01 00:30 UTC" in text
+    assert "may no longer be available" in text
+    assert "current bid/ask, spread" in text
 
 
 def test_supported_market_allowlist_excludes_requested_indices() -> None:
@@ -278,25 +306,21 @@ def test_market_menu_uses_local_allowlist_without_deriv_symbol_lookup(tmp_path) 
     bot.db.close()
 
 
-def test_deriv_client_tries_secondary_websocket_endpoint(monkeypatch) -> None:
+def test_deriv_client_connects_to_public_market_endpoint(monkeypatch) -> None:
     calls = []
     sentinel = object()
 
     async def connect(url, **_kwargs):
         calls.append(url)
-        if len(calls) == 1:
-            raise OSError("primary endpoint unavailable")
         return sentinel
 
-    monkeypatch.setattr("deriv_client.websockets.connect", connect)
+    monkeypatch.setattr("websockets.asyncio.client.connect", connect)
     client = DerivClient("123", lambda *_: None)
 
     connected = asyncio.run(client.connect())
 
     assert connected is sentinel
-    assert len(calls) == 2
-    assert "ws.derivws.com" in calls[0]
-    assert "ws.binaryws.com" in calls[1]
+    assert calls == ["wss://api.derivws.com/trading/v1/options/ws/public"]
 
 
 def test_alphanumeric_deriv_app_id_is_preserved() -> None:
@@ -307,7 +331,7 @@ def test_alphanumeric_deriv_app_id_is_preserved() -> None:
     assert not client.app_id_was_invalid
 
 
-def test_status_configuration_message_identifies_non_numeric_app_id(monkeypatch) -> None:
+def test_status_configuration_message_identifies_invalid_app_id(monkeypatch) -> None:
     monkeypatch.setattr(main, "CONFIGURED_APP_ID", "bad/id")
     monkeypatch.setattr(main, "APP_ID_CONFIG_WARNING", True)
     monkeypatch.setattr(main, "APP_ID", "1089")
@@ -315,24 +339,9 @@ def test_status_configuration_message_identifies_non_numeric_app_id(monkeypatch)
     message = main.app_id_configuration_message()
 
     assert "invalid format" in message
-    assert "fallback app ID 1089" in message
+    assert "public market-data endpoint does not use it" in message
     assert "account API token" in message
     assert "bad/id" not in message
-
-
-def test_deriv_client_passes_alphanumeric_app_id_to_websocket(monkeypatch) -> None:
-    calls = []
-
-    async def connect(url, **_kwargs):
-        calls.append(url)
-        return object()
-
-    monkeypatch.setattr("deriv_client.websockets.connect", connect)
-    client = DerivClient("AbC123xyz789", lambda *_: None)
-
-    asyncio.run(client.connect())
-
-    assert "app_id=AbC123xyz789" in calls[0]
 
 
 def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path) -> None:
@@ -373,13 +382,43 @@ def test_setup_uses_only_fresh_completed_15m_candles(tmp_path) -> None:
 
     bot.client.get_candles = get_candles
 
-    signal, timeframe, error = asyncio.run(bot.get_setup(market))
+    signal, reason, error = asyncio.run(bot.get_setup(market))
 
     assert not error
     assert calls == [(market["symbol"], 900, 240)]
-    assert timeframe == "15m"
+    assert reason == ""
     assert signal is not None and signal.timeframe == "15m"
     assert signal.trigger_epoch == latest_epoch
+    bot.db.close()
+
+
+def test_scan_reports_reasons_and_distinguishes_unavailable_data(tmp_path) -> None:
+    bot = SignalBot(tmp_path / "scan-diagnostics.sqlite3")
+    sent = []
+
+    async def get_setup(market):
+        if market["alias"] == "v50":
+            return None, "buy: no recent liquidity sweep; sell: EMA trend not aligned", ""
+        return None, "", "feed unavailable"
+
+    async def capture_message(_session, _chat_id, text, reply_markup=None):
+        sent.append(text)
+
+    bot.get_setup = get_setup
+    bot.send_message = capture_message
+
+    async def exercise():
+        await bot.report_setup(None, 14, FALLBACK_MARKETS[0])
+        await bot.scan_markets(None, 14, FALLBACK_MARKETS[:2])
+
+    asyncio.run(exercise())
+
+    assert "First unmet condition in each direction" in sent[0]
+    assert "buy: no recent liquidity sweep" in sent[0]
+    assert "v50: no setup (buy: no recent liquidity sweep" in sent[-1]
+    assert "v75: data unavailable (feed unavailable)" in sent[-1]
+    assert "Some markets could not be checked" in sent[-1]
+    assert "No valid setup found" not in sent[-1]
     bot.db.close()
 
 
