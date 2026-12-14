@@ -153,7 +153,9 @@ class StrategyConfig:
     break_max_age: int = 12
     zone_max_age: int = 30
     breakout_retest_window: int = 24
-    min_score: float = 60.0
+    min_score: float = 0.0  # grading floor only; the structural core qualifies a setup
+    min_confirmations: int = 1  # extra confirmations (sweep, displacement, ...) needed on top of the core
+    require_rejection: bool = True  # retest candle must close in the trade direction
     min_rr: float = 3.0
     stop_atr_buffer: float = 0.2
     min_risk_atr: float = 0.5
@@ -171,6 +173,16 @@ SYMBOL_OVERRIDES: dict[str, dict] = {
     "JD50": {"stop_atr_buffer": 0.4, "max_risk_atr": 8.0},
     "JD75": {"stop_atr_buffer": 0.4, "max_risk_atr": 8.0},
 }
+
+# Bias, structure break, an FVG/order block and its retest form the core; these only add confirmation.
+CONFIRMATIONS = (
+    "sweep", "displacement", "premium_discount", "htf_zone", "candlestick", "breakout_retest", "inverse_level",
+)
+
+
+def grade_for(confirmations: int) -> str:
+    return "A+" if confirmations >= 4 else "A" if confirmations >= 2 else "B"
+
 
 SCORE_WEIGHTS = {
     "htf_bias": 20, "sweep": 15, "structure_break": 15, "displacement": 10, "fvg": 10,
@@ -201,6 +213,7 @@ class Analysis:
     category: str = CATEGORY_NO_SETUP
     reasons: list[str] = field(default_factory=list)
     score: Optional[float] = None
+    grade: str = ""
     bias: str = "unknown"
     structure: str = "unknown"
     setup: str = "none"
@@ -492,8 +505,14 @@ def analyze_mtf(
         notes.append(f"{direction}: {label} and zone found; waiting for retest of {'/'.join(z[0] for z in zones)}")
         result.setup = f"{label} + {'/'.join(z[0] for z in zones)}, awaiting retest"
         return _finish(result, cfg, components, None)
-    components["zone_retest"] = True
     zone_name, _, zone_low, zone_high = zone
+    retest = c5[-1]
+    rejected = retest.close > retest.open if direction == "buy" else retest.close < retest.open
+    if cfg.require_rejection and not rejected:
+        notes.append(f"{direction}: zone touched but the retest candle closed against the trade; waiting for a rejection candle")
+        result.setup = f"{label} + {zone_name}, retest without rejection"
+        return _finish(result, cfg, components, None)
+    components["zone_retest"] = True
     result.setup = f"{direction} {label} + {zone_name} retest"
 
     demand_supply = htf_zones(c15, atr15, cfg)
@@ -551,6 +570,15 @@ def analyze_mtf(
         risk = stop - entry
     score = _score(components, weights)
     result.score = score
+    confirmed = [n for n in CONFIRMATIONS if components.get(n)]
+    result.grade = grade_for(len(confirmed))
+    if not cfg.legacy_ema and len(confirmed) < cfg.min_confirmations:
+        result.setup += " (unconfirmed)"
+        notes.append(
+            f"core setup valid but {len(confirmed)}/{cfg.min_confirmations} required confirmations; "
+            f"none of: {', '.join(n for n in CONFIRMATIONS if n in components and not components[n])}"
+        )
+        return result
     if score < cfg.min_score:
         missing = [n for n, ok in components.items() if not ok]
         notes.append(f"confluence {score:.0f} < required {cfg.min_score:.0f}; missing: {', '.join(missing)}")
@@ -568,12 +596,12 @@ def analyze_mtf(
     detail = [n for n, ok in components.items() if ok]
     result.signal = Signal(
         direction, symbol, entry, stop, take_profit,
-        "5m " + result.setup + f" | 15m {bias} | confluence {score:.0f}: " + ", ".join(detail),
+        "5m " + result.setup + f" | 15m {bias} | grade {result.grade} | confluence {score:.0f}: " + ", ".join(detail),
         timeframe="5m", trigger_epoch=c5[break_index].epoch,
     )
     result.state = direction.upper()
     result.category = CATEGORY_SETUP
-    notes.append("all mandatory conditions met and confluence threshold passed")
+    notes.append(f"core structure valid with {len(confirmed)} confirmation(s); grade {result.grade}")
     log.info("%s %s score=%.0f %s", symbol, result.state, score, result.setup)
     return result
 

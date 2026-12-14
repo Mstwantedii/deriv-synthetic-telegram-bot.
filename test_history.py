@@ -408,3 +408,21 @@ def test_report_marks_backtest_and_low_samples_per_symbol() -> None:
     assert "BACKTEST — historical simulation only" in report
     assert "## R_75 — spread 0.0 bps" in report and "## R_75 — spread 2.0 bps" in report
     assert "LOW SAMPLE" in report and "Pooled hold-out summary (secondary" in report
+
+
+def test_core_setup_qualifies_without_every_component_and_is_graded() -> None:
+    buy = analyze_mtf("R_75", *split(bullish_scenario()))
+    assert buy.state == "BUY" and buy.grade in {"B", "A", "A+"}
+    assert not all(buy.components.values())  # a trade does not need every condition
+    assert f"grade {buy.grade}" in buy.signal.reason
+
+
+def test_precision_gates_reject_unconfirmed_setups_and_missing_rejection() -> None:
+    c5, c15 = split(bullish_scenario())
+    impossible = analyze_mtf("R_75", c5, c15, StrategyConfig(min_confirmations=99))
+    assert impossible.state == "WAIT" and "required confirmations" in impossible.reason_text()
+
+    last = c5[-1]
+    bearish_close = c5[:-1] + [Candle(last.epoch, last.close, last.high, last.low, last.close - 0.0001)]
+    result = analyze_mtf("R_75", bearish_close, split(bearish_close)[1])
+    assert result.state == "WAIT" and "rejection" in result.reason_text()

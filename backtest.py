@@ -12,11 +12,11 @@ from validation import (
 )
 
 ENGINE_FLAGS = {
-    "legacy_ema": {"legacy_ema": True, "inverse_levels": False},
+    "legacy_ema": {"legacy_ema": True, "inverse_levels": False, "min_score": 60.0, "require_rejection": False},
     "ema_free": {},
     "ema_free_no_inverse": {"inverse_levels": False},
 }
-DEFAULT_THRESHOLDS = (50.0, 60.0, 70.0)
+DEFAULT_THRESHOLDS = (0.0, 50.0, 60.0, 70.0)
 MIN_TRAIN_TRADES = 10
 
 
