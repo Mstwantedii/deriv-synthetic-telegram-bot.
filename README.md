@@ -25,17 +25,18 @@ Volatility 10, 25, 100, 10s, 25s, 100s, 150s and Jump 10, 25, 100 are excluded. 
 - `/history` shows stored 5m/15m candle counts, gaps and last sync status for every market.
 - `/status` reports whether monitoring is on and tests the live Deriv candle connection; `/help` lists commands.
 
-Setups use completed candles only: 15m candles set the bias and 5m candles trigger entries (see *Strategy and history* below). The bot requires at least 200 completed candles, checks freshness and recent gaps, and looks for aligned EMA50/EMA200 trend and RSI momentum, followed by a recent liquidity sweep, market-structure shift, fair-value gap, and midpoint retest. A no-setup result reports the first unmet condition for buy and sell; data failures are reported separately. Entry, stop, and target are rounded to the configured market precision; the target is kept at least 3R from the stop. The entry is a historical midpoint reference, not a live quote: check the current bid/ask and spread because a different fill changes the risk/reward. This is not a guarantee of execution or profit.
+Setups use completed candles only: 15m candles set the bias and 5m candles trigger entries (see *Strategy and history* below). The bot requires at least 200 completed candles, checks freshness and recent gaps, and uses price action only: 15m swing structure sets the bias, then 5m BOS/CHoCH, displacement, fair-value gap or order block, and a retest. A no-setup result reports the first unmet condition for buy and sell; data failures are reported separately. Entry, stop, and target are rounded to the configured market precision; the target is kept at least 3R from the stop. The entry is a historical midpoint reference, not a live quote: check the current bid/ask and spread because a different fill changes the risk/reward. This is not a guarantee of execution or profit.
 
 Repeated `/setup` requests for the same market, direction, and completed 15m trigger candle are logged once. The `/result` report separates actual exit-price results from button-declared target/stop hits and shows sample count, win rate, expectancy, net R, profit factor, and maximum drawdown. Use actual exit prices for evidence; button-selected outcomes assume exact target/stop fills. Results persist locally in `trade-results.sqlite3`, which is ignored by Git.
 
 ## Strategy and history
 
 - **History**: `ticks_history` candles (5m and 15m, target 2,000 each) are paged backwards, retried on failure, and stored in `candle-history.sqlite3` (override with `HISTORY_DATABASE`). Only completed candles are stored; duplicates are ignored, gaps are detected and re-requested, and each scan fetches only new candles. Markets come from `active_symbols` (filtered to the allowed list), falling back to the configured mappings if that call fails.
-- **15m bias**: swing structure (HH/HL vs LH/LL) must agree with EMA 20/50/200; disagreement is reported as conflicting structure, a ranging structure as no bias.
-- **5m trigger** (in the bias direction): BOS/CHoCH, then an unmitigated FVG or order block, then a retest on the latest completed candle. Sweeps, 15m supply/demand/S-R zones, candlestick patterns, breakout-retest, 5m EMA and RSI add to a confluence score (indicators confirm; they never create a trade). The score is the weighted share of conditions actually detected; the default threshold is 60 (`StrategyConfig.min_score`). Per-symbol overrides live in `SYMBOL_OVERRIDES` in `strategy.py` and are untuned starting points.
+- **15m bias**: swing structure alone (HH/HL bullish, LH/LL bearish). Ranging structure gives no bias; a trend whose latest close already broke its last swing is reported as conflicting structure. No EMA or moving-average filter is used anywhere in the default engine.
+- **5m trigger** (in the bias direction): BOS/CHoCH, then an unmitigated FVG or order block, then a retest on the latest completed candle. Liquidity sweeps, displacement, premium/discount position in the 15m range, 15m supply/demand/S-R zones, candlestick patterns, breakout-retest and a minor RSI confirmation add to a confluence score (nothing but structure can create a trade). ATR is used only for stop placement and the risk check. The score is the weighted share of conditions actually detected; a setup does not need every component: the structural core (bias, break, FVG/order block, retest) qualifies it, `min_confirmations` (default 1) extra confirmations are required, and the score only grades it (A+/A/B). Precision gates: the retest candle must close in the trade direction (`require_rejection`) and the entry is tightened to the flipped level when present. `min_score` defaults to 0 (the backtest picks 0/50/60/70 on train only) Per-symbol overrides live in `SYMBOL_OVERRIDES` in `strategy.py` and are untuned.
 - **Diagnostics**: every no-trade result is categorised (no valid setup, insufficient data, data/API failure, indicator failure, conflicting structure, risk rejected) and logged with its reason. Set `LOG_LEVEL=DEBUG` for more.
-- **Backtest**: `python backtest.py --symbols R_75 1HZ75V` syncs history, then evaluates each symbol independently on a chronological 60/20/20 train/validation/out-of-sample split; the confluence threshold is chosen on train only. Use `--offline` to use stored candles only.
+- **Inverse levels**: a 15m swing level broken by a close and held since (resistance turned support, or the mirror) narrows the entry band and adds a minor score component (`StrategyConfig.inverse_levels`).
+- **Backtest / comparison**: see "Backtest and tests" below.
 
 ## Run in Codespaces
 
@@ -58,11 +59,12 @@ Codespaces can stop or suspend when idle; no Python change can guarantee command
 ## Backtest and tests
 
 ```bash
-pip install -r requirements-dev.txt
-python backtest.py --symbol 1HZ75V --count 15000
+python backtest.py --symbols R_50 R_75 1HZ50V 1HZ75V JD50 JD75 --count 2000 --spread-bps 0 2   # fetch + compare
+python backtest.py --offline --symbols R_75      # stored candles only
+python backtest.py --offline --min-score 60      # same threshold for every engine
 pytest -q
 ```
 
-`python test_ws.py` is a manual connectivity check for Deriv's public WebSocket; it is not part of the `pytest` suite.
+Outputs `comparison-report.md` and `backtest-results.json`. Engines compared on identical cleaned candles, split epochs and execution model: `legacy_ema` (comparison only), `ema_free` (default) and `ema_free_no_inverse`. Reports are per symbol and per spread, with train/validation/out-of-sample segments, market regimes (reporting only), win rate with 95% CI, profit factor, expectancy (R), net R, max drawdown, average planned RR and max consecutive losses.
 
-Backtests use complete resampled candles, treat same-candle stop/target ambiguity as a stop first, and report expectancy, profit factor, and drawdown. They do not model spread, slippage, or all execution details. Backtests are historical estimates only; confirm data availability and verify strategy performance over a large out-of-sample sample before risking money.
+Assumptions: signals use completed candles; entry fills at the next candle's open; the spread is an assumed basis-point value (Deriv candles have no bid/ask); same-candle stop and target counts as a stop; gaps fill at the open; slippage and commissions are not modelled; decisions are skipped across missing candles. Segments under 30 trades are flagged LOW SAMPLE and must not be read as reliable. These are backtest results, not live results; `/result` performance is separately labelled live/forward.

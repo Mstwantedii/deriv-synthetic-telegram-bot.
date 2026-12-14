@@ -124,102 +124,6 @@ def recent_fvg_after(
     return None
 
 
-def analyze(
-    symbol: str,
-    candles_15m: Sequence[Candle],
-) -> Optional[Signal]:
-    signal, _ = analyze_with_reason(symbol, candles_15m)
-    return signal
-
-
-def analyze_with_reason(
-    symbol: str,
-    candles_15m: Sequence[Candle],
-) -> tuple[Optional[Signal], str]:
-    if len(candles_15m) < 200:
-        return None, "insufficient 15m candles"
-
-    closes = [candle.close for candle in candles_15m]
-    ema50 = ema(closes, 50)
-    ema200 = ema(closes, 200)
-    momentum = rsi(closes)
-    volatility = atr(candles_15m)
-    if None in (ema50, ema200, momentum, volatility):
-        return None, "indicators unavailable"
-
-    trend_up = ema50 > ema200 and closes[-1] > ema50
-    trend_down = ema50 < ema200 and closes[-1] < ema50
-
-    rejected = []
-    for direction, trend_ok, momentum_ok in (
-        ("buy", trend_up, momentum > 50),
-        ("sell", trend_down, momentum < 50),
-    ):
-        if not trend_ok:
-            rejected.append(f"{direction}: EMA trend not aligned")
-            continue
-        if not momentum_ok:
-            rejected.append(f"{direction}: RSI momentum not aligned")
-            continue
-        sweep = recent_sweep(candles_15m, direction)
-        if sweep is None:
-            rejected.append(f"{direction}: no recent liquidity sweep")
-            continue
-        shift_index = recent_structure_shift(candles_15m, direction, sweep[0])
-        if shift_index is None:
-            rejected.append(f"{direction}: no structure shift after sweep")
-            continue
-        fvg = recent_fvg_after(candles_15m, shift_index, direction)
-        if fvg is None:
-            rejected.append(f"{direction}: no fair-value gap after shift")
-            continue
-
-        _, zone_low, zone_high = fvg
-        zone_midpoint = (zone_low + zone_high) / 2
-        retest = candles_15m[-1]
-        if direction == "buy":
-            if not (retest.low <= zone_midpoint <= retest.close and retest.close > zone_low):
-                rejected.append(f"{direction}: latest candle did not confirm midpoint retest")
-                continue
-            entry = zone_midpoint
-            stop = sweep[1] - 0.2 * volatility
-            risk = entry - stop
-            if risk <= 0:
-                rejected.append(f"{direction}: invalid stop distance")
-                continue
-            return Signal(
-                "buy",
-                symbol,
-                entry,
-                stop,
-                entry + 3 * risk,
-                "15m EMA trend + RSI momentum + liquidity sweep + structure shift + FVG midpoint retest",
-                timeframe="15m",
-                trigger_epoch=candles_15m[-1].epoch,
-            ), ""
-
-        if not (retest.high >= zone_midpoint >= retest.close and retest.close < zone_high):
-            rejected.append(f"{direction}: latest candle did not confirm midpoint retest")
-            continue
-        entry = zone_midpoint
-        stop = sweep[1] + 0.2 * volatility
-        risk = stop - entry
-        if risk <= 0:
-            rejected.append(f"{direction}: invalid stop distance")
-            continue
-        return Signal(
-            "sell",
-            symbol,
-            entry,
-            stop,
-            entry - 3 * risk,
-            "15m EMA trend + RSI momentum + liquidity sweep + structure shift + FVG midpoint retest",
-            timeframe="15m",
-            trigger_epoch=candles_15m[-1].epoch,
-        ), ""
-    return None, "; ".join(rejected)
-
-
 # ---------------------------------------------------------------------------
 # Multi-timeframe engine: 15m bias/zones + 5m triggers, confluence scored.
 # ---------------------------------------------------------------------------
@@ -249,7 +153,9 @@ class StrategyConfig:
     break_max_age: int = 12
     zone_max_age: int = 30
     breakout_retest_window: int = 24
-    min_score: float = 60.0
+    min_score: float = 0.0  # grading floor only; the structural core qualifies a setup
+    min_confirmations: int = 1  # extra confirmations (sweep, displacement, ...) needed on top of the core
+    require_rejection: bool = True  # retest candle must close in the trade direction
     min_rr: float = 3.0
     stop_atr_buffer: float = 0.2
     min_risk_atr: float = 0.5
@@ -257,6 +163,9 @@ class StrategyConfig:
     rsi_overbought: float = 75.0
     rsi_oversold: float = 25.0
     displacement_atr: float = 1.5
+    break_displacement_atr: float = 1.0
+    inverse_levels: bool = True  # role-reversal key levels (broken resistance -> support and vice versa)
+    legacy_ema: bool = False  # previous EMA-based engine, kept only for comparison backtests
 
 
 # Starting points only; they have not been tuned on live data.
@@ -265,11 +174,32 @@ SYMBOL_OVERRIDES: dict[str, dict] = {
     "JD75": {"stop_atr_buffer": 0.4, "max_risk_atr": 8.0},
 }
 
+# Bias, structure break, an FVG/order block and its retest form the core; these only add confirmation.
+CONFIRMATIONS = (
+    "sweep", "displacement", "premium_discount", "htf_zone", "candlestick", "breakout_retest", "inverse_level",
+)
+
+
+def grade_for(confirmations: int) -> str:
+    return "A+" if confirmations >= 4 else "A" if confirmations >= 2 else "B"
+
+
 SCORE_WEIGHTS = {
+    "htf_bias": 20, "sweep": 15, "structure_break": 15, "displacement": 10, "fvg": 10,
+    "order_block": 10, "zone_retest": 10, "premium_discount": 10, "htf_zone": 10,
+    "candlestick": 5, "breakout_retest": 5, "inverse_level": 5, "rsi": 5,
+}
+LEGACY_SCORE_WEIGHTS = {
     "htf_bias": 25, "sweep": 15, "structure_break": 15, "fvg": 10, "order_block": 10,
     "zone_retest": 10, "htf_zone": 10, "candlestick": 5, "breakout_retest": 5,
     "ema": 5, "rsi": 5,
 }
+
+
+def weights_for(cfg: "StrategyConfig") -> dict[str, int]:
+    if cfg.legacy_ema:
+        return LEGACY_SCORE_WEIGHTS
+    return {k: v for k, v in SCORE_WEIGHTS.items() if k != "inverse_level" or cfg.inverse_levels}
 
 
 def config_for(symbol: str, base: StrategyConfig | None = None) -> StrategyConfig:
@@ -283,6 +213,7 @@ class Analysis:
     category: str = CATEGORY_NO_SETUP
     reasons: list[str] = field(default_factory=list)
     score: Optional[float] = None
+    grade: str = ""
     bias: str = "unknown"
     structure: str = "unknown"
     setup: str = "none"
@@ -318,10 +249,26 @@ def structure_trend(highs: list, lows: list) -> str:
 
 
 def htf_bias(candles_15m: Sequence[Candle], cfg: StrategyConfig):
-    closes = [c.close for c in candles_15m]
-    e20, e50, e200 = ema(closes, 20), ema(closes, 50), ema(closes, 200)
+    """15m bias from swing structure alone. Returns (bias, structure, detail).
+    A trending structure whose latest close has already broken its last protected
+    swing is reported as conflicting rather than traded."""
     highs, lows = find_swings(candles_15m, cfg.swing_k)
     structure = structure_trend(highs, lows)
+    if cfg.legacy_ema:
+        return _legacy_ema_bias(candles_15m, structure)
+    price = candles_15m[-1].close
+    if structure == "bullish" and price < lows[-1][1]:
+        return "conflict", structure, "latest close is below the last 15m swing low"
+    if structure == "bearish" and price > highs[-1][1]:
+        return "conflict", structure, "latest close is above the last 15m swing high"
+    if structure in ("bullish", "bearish"):
+        return structure, structure, "swing structure"
+    return "neutral", structure, "swing structure"
+
+
+def _legacy_ema_bias(candles_15m: Sequence[Candle], structure: str):
+    closes = [c.close for c in candles_15m]
+    e20, e50, e200 = ema(closes, 20), ema(closes, 50), ema(closes, 200)
     if None in (e20, e50, e200):
         return "unknown", structure, "indicator"
     price = closes[-1]
@@ -333,10 +280,24 @@ def htf_bias(candles_15m: Sequence[Candle], cfg: StrategyConfig):
         ema_dir = "neutral"
     opposite = {"bullish": "bearish", "bearish": "bullish"}
     if structure in opposite and ema_dir == opposite[structure]:
-        return "conflict", structure, ema_dir
+        return "conflict", structure, f"EMA20/50/200 is {ema_dir}"
     if structure in opposite and ema_dir in (structure, "neutral"):
         return structure, structure, ema_dir
     return "neutral", structure, ema_dir
+
+
+def premium_discount(candles_15m: Sequence[Candle], cfg: StrategyConfig, price_low: float, price_high: float, direction: str) -> bool:
+    """Buy entries should sit in the discount half, sells in the premium half, of the
+    15m dealing range (last swing low to last swing high)."""
+    highs, lows = find_swings(candles_15m, cfg.swing_k)
+    if not highs or not lows:
+        return False
+    top, bottom = max(highs[-1][1], lows[-1][1]), min(highs[-1][1], lows[-1][1])
+    if top <= bottom:
+        return False
+    equilibrium = (top + bottom) / 2
+    midpoint = (price_low + price_high) / 2
+    return midpoint <= equilibrium if direction == "buy" else midpoint >= equilibrium
 
 
 def htf_zones(candles: Sequence[Candle], atr_value: float, cfg: StrategyConfig) -> list[dict]:
@@ -425,6 +386,22 @@ def candlestick_pattern(candles: Sequence[Candle], direction: str) -> Optional[s
     return None
 
 
+def inverse_levels(candles_15m: Sequence[Candle], cfg: StrategyConfig, direction: str) -> list[float]:
+    """Role-reversal levels from 15m swings. For buys: a swing high that was broken by a
+    15m close and has held above since (now support). For sells: the mirror. Uses only
+    swings already confirmed and closes after them, so it is free of look-ahead."""
+    highs, lows = find_swings(candles_15m, cfg.swing_k)
+    source = highs if direction == "buy" else lows
+    found = []
+    for index, level in source[-8:]:
+        later = candles_15m[index + cfg.swing_k + 1:]
+        beyond = (lambda c: c.close > level) if direction == "buy" else (lambda c: c.close < level)
+        first = next((i for i, c in enumerate(later) if beyond(c)), None)
+        if first is not None and all(beyond(c) for c in later[first:]):
+            found.append(level)
+    return found
+
+
 def breakout_retest(candles, levels: list[float], direction: str, atr_value: float, window: int) -> Optional[float]:
     last = candles[-1]
     recent = candles[-window:]
@@ -464,26 +441,27 @@ def analyze_mtf(
     c15 = list(candles_15m[-cfg.window_15m:])
     atr5, atr15 = atr(c5), atr(c15)
     rsi5 = rsi([c.close for c in c5])
-    ema20_5 = ema([c.close for c in c5], 20)
-    ema50_5 = ema([c.close for c in c5], 50)
+    ema20_5 = ema([c.close for c in c5], 20) if cfg.legacy_ema else 0
+    ema50_5 = ema([c.close for c in c5], 50) if cfg.legacy_ema else 0
     if None in (atr5, atr15, rsi5, ema20_5, ema50_5) or atr5 <= 0 or atr15 <= 0:
         result.category = CATEGORY_INDICATOR
-        result.reasons.append("indicator calculation failed (ATR/RSI/EMA unavailable or zero)")
+        result.reasons.append("indicator calculation failed (ATR/RSI unavailable or zero range)")
         return result
+    weights = weights_for(cfg)
 
     bias, structure, ema_dir = htf_bias(c15, cfg)
     result.bias, result.structure = bias, structure
     if bias == "conflict":
         result.category = CATEGORY_CONFLICT
-        result.reasons.append(f"15m structure is {structure} but EMA20/50/200 is {ema_dir}")
+        result.reasons.append(f"15m structure is {structure} but {ema_dir}")
         return result
     if bias == "neutral":
         result.reasons.append(
-            f"no 15m bias: structure {structure}, EMA alignment {ema_dir}"
+            f"no 15m bias: swing structure is {structure}"
         )
         return result
     direction = "buy" if bias == "bullish" else "sell"
-    components = {name: False for name in SCORE_WEIGHTS}
+    components = {name: False for name in weights}
     components["htf_bias"] = True
     result.components = components
     notes = result.reasons
@@ -527,8 +505,14 @@ def analyze_mtf(
         notes.append(f"{direction}: {label} and zone found; waiting for retest of {'/'.join(z[0] for z in zones)}")
         result.setup = f"{label} + {'/'.join(z[0] for z in zones)}, awaiting retest"
         return _finish(result, cfg, components, None)
-    components["zone_retest"] = True
     zone_name, _, zone_low, zone_high = zone
+    retest = c5[-1]
+    rejected = retest.close > retest.open if direction == "buy" else retest.close < retest.open
+    if cfg.require_rejection and not rejected:
+        notes.append(f"{direction}: zone touched but the retest candle closed against the trade; waiting for a rejection candle")
+        result.setup = f"{label} + {zone_name}, retest without rejection"
+        return _finish(result, cfg, components, None)
+    components["zone_retest"] = True
     result.setup = f"{direction} {label} + {zone_name} retest"
 
     demand_supply = htf_zones(c15, atr15, cfg)
@@ -548,15 +532,34 @@ def analyze_mtf(
     ) is not None
     pattern = candlestick_pattern(c5, direction)
     components["candlestick"] = pattern is not None
-    ema_ok = ema20_5 > ema50_5 if direction == "buy" else ema20_5 < ema50_5
-    components["ema"] = ema_ok
+    if cfg.legacy_ema:
+        components["ema"] = ema20_5 > ema50_5 if direction == "buy" else ema20_5 < ema50_5
+    else:
+        body_needed = cfg.break_displacement_atr * atr5
+        impulse = c5[max(break_index - 1, 0):break_index + 2]
+        components["displacement"] = any(
+            (c.close - c.open if direction == "buy" else c.open - c.close) >= body_needed
+            for c in impulse
+        )
+        components["premium_discount"] = premium_discount(c15, cfg, zone_low, zone_high, direction)
     rsi_ok = (
         (40 <= rsi5 <= cfg.rsi_overbought) if direction == "buy"
         else (100 - cfg.rsi_overbought <= rsi5 <= 60)
     )
     components["rsi"] = rsi_ok
 
-    entry = min(max(c5[-1].close, zone_low), zone_high)
+    entry_low, entry_high = zone_low, zone_high
+    if cfg.inverse_levels and not cfg.legacy_ema:
+        band = [
+            (max(zone_low, lv - 0.25 * atr5), min(zone_high, lv + 0.25 * atr5))
+            for lv in inverse_levels(c15, cfg, direction)
+        ]
+        band = [(lo, hi) for lo, hi in band if lo <= hi]
+        components["inverse_level"] = bool(band)
+        if band:
+            # tighten the entry to where the zone and the flipped level agree
+            entry_low, entry_high = band[-1]
+    entry = min(max(c5[-1].close, entry_low), entry_high)
     if direction == "buy":
         anchor = min(zone_low, sweep[1]) if sweep else zone_low
         stop = anchor - cfg.stop_atr_buffer * atr5
@@ -565,8 +568,17 @@ def analyze_mtf(
         anchor = max(zone_high, sweep[1]) if sweep else zone_high
         stop = anchor + cfg.stop_atr_buffer * atr5
         risk = stop - entry
-    score = _score(components)
+    score = _score(components, weights)
     result.score = score
+    confirmed = [n for n in CONFIRMATIONS if components.get(n)]
+    result.grade = grade_for(len(confirmed))
+    if not cfg.legacy_ema and len(confirmed) < cfg.min_confirmations:
+        result.setup += " (unconfirmed)"
+        notes.append(
+            f"core setup valid but {len(confirmed)}/{cfg.min_confirmations} required confirmations; "
+            f"none of: {', '.join(n for n in CONFIRMATIONS if n in components and not components[n])}"
+        )
+        return result
     if score < cfg.min_score:
         missing = [n for n, ok in components.items() if not ok]
         notes.append(f"confluence {score:.0f} < required {cfg.min_score:.0f}; missing: {', '.join(missing)}")
@@ -584,21 +596,22 @@ def analyze_mtf(
     detail = [n for n, ok in components.items() if ok]
     result.signal = Signal(
         direction, symbol, entry, stop, take_profit,
-        "5m " + result.setup + f" | 15m {bias} | confluence {score:.0f}: " + ", ".join(detail),
+        "5m " + result.setup + f" | 15m {bias} | grade {result.grade} | confluence {score:.0f}: " + ", ".join(detail),
         timeframe="5m", trigger_epoch=c5[break_index].epoch,
     )
     result.state = direction.upper()
     result.category = CATEGORY_SETUP
-    notes.append("all mandatory conditions met and confluence threshold passed")
+    notes.append(f"core structure valid with {len(confirmed)} confirmation(s); grade {result.grade}")
     log.info("%s %s score=%.0f %s", symbol, result.state, score, result.setup)
     return result
 
 
-def _score(components: dict[str, bool]) -> float:
-    earned = sum(w for name, w in SCORE_WEIGHTS.items() if components.get(name))
-    return 100.0 * earned / sum(SCORE_WEIGHTS.values())
+def _score(components: dict[str, bool], weights: dict[str, int]) -> float:
+    earned = sum(w for name, w in weights.items() if components.get(name))
+    return 100.0 * earned / sum(weights.values())
 
 
 def _finish(result: Analysis, cfg: StrategyConfig, components: dict, _unused) -> Analysis:
-    result.score = _score(components)
+    weights = weights_for(cfg)
+    result.score = _score(components, weights)
     return result
