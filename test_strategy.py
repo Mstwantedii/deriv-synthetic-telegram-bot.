@@ -25,7 +25,7 @@ def test_setup_alert_labels_reference_and_confirmation_time() -> None:
     signal = Signal("buy", "R_75", 100, 98, 106, "test", trigger_epoch=900)
     text = format_signal(signal, FALLBACK_MARKETS[1])
 
-    assert "Entry reference:" in text
+    assert "Entry:" in text and "zone retest reference" in text
     assert "1970-01-01 00:30 UTC" in text
     assert "may no longer be available" in text
     assert "current bid/ask, spread" in text
