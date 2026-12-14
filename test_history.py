@@ -7,7 +7,7 @@ import pytest
 
 import deriv_client
 import strategy
-from backtest import backtest_symbol, exit_for_candle, resample, simulate
+from backtest import backtest_symbol, compare_engines, exit_for_candle, resample, simulate
 from candle_store import CandleStore, sync_symbol
 from deriv_client import DerivClient
 from main import FALLBACK_MARKETS, SignalBot
@@ -280,3 +280,35 @@ def test_bot_reports_data_failure_not_no_trade(tmp_path) -> None:
     assert analysis.category == CATEGORY_DATA_ERROR and "socket closed" in error
     bot.db.close()
     bot.store.close()
+
+
+def test_default_engine_never_calls_ema_and_scores_price_action_components(monkeypatch) -> None:
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("EMA must not be used by the default engine")
+
+    monkeypatch.setattr(strategy, "ema", forbidden)
+    result = analyze_mtf("R_75", *split(bullish_scenario()))
+
+    assert result.state == "BUY"
+    assert result.components["displacement"] and "ema" not in result.components
+    assert "premium_discount" in result.components
+
+
+def test_legacy_engine_remains_available_for_comparison() -> None:
+    legacy = analyze_mtf("R_75", *split(bullish_scenario()), StrategyConfig(legacy_ema=True))
+    assert "ema" in legacy.components and "displacement" not in legacy.components
+
+
+def test_broken_15m_structure_is_reported_as_conflict_not_traded() -> None:
+    c5, c15 = split(bullish_scenario())
+    last = c15[-1]
+    broken = c15[:-1] + [Candle(last.epoch, last.open, last.high, 50, 50)]
+    bias, structure, detail = strategy.htf_bias(broken, StrategyConfig())
+    assert (bias, structure) == ("conflict", "bullish") and "swing low" in detail
+
+
+def test_compare_engines_uses_identical_dataset() -> None:
+    c5, c15 = split(bullish_scenario())
+    both = compare_engines("R_75", c5, c15)
+    assert both["legacy_ema"]["engine"] == "legacy_ema" and both["ema_free"]["engine"] == "ema_free"
+    assert both["legacy_ema"]["candles_5m"] == both["ema_free"]["candles_5m"] == len(c5)

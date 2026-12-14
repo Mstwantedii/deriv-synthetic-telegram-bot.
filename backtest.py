@@ -6,6 +6,8 @@ import time
 from deriv_client import DerivClient
 from performance import summarize_r
 from candle_store import GRANULARITIES, TARGET_CANDLES, CandleStore, sync_symbol
+from dataclasses import replace
+
 from strategy import Candle, StrategyConfig, analyze_mtf, config_for
 
 
@@ -136,20 +138,24 @@ def backtest_symbol(
     candles_15m: list[Candle],
     thresholds: tuple[float, ...] = (50.0, 60.0, 70.0),
     min_train_trades: int = 5,
+    legacy: bool = False,
 ) -> dict:
     """Chronological 60/20/20 train/validation/out-of-sample split. The confluence
     threshold is chosen on train only (best expectancy with enough trades); validation
     and out-of-sample are then reported with that threshold and nothing else is tuned."""
-    base = config_for(symbol)
+    base = replace(config_for(symbol), legacy_ema=legacy)
     n = len(candles_5m)
     train_end, validation_end = int(n * 0.6), int(n * 0.8)
-    result = {"symbol": symbol, "candles_5m": n, "candles_15m": len(candles_15m)}
+    result = {
+        "symbol": symbol, "engine": "legacy_ema" if legacy else "ema_free",
+        "candles_5m": n, "candles_15m": len(candles_15m),
+    }
     if n < base.min_candles_5m + 100:
         result["error"] = f"insufficient history: {n} 5m candles"
         return result
     best, train_summaries = None, {}
     for threshold in thresholds:
-        cfg = StrategyConfig(**{**base.__dict__, "min_score": threshold})
+        cfg = replace(base, min_score=threshold)
         sim = simulate(symbol, candles_5m, candles_15m, cfg, 0, train_end)
         summary = summarize_segment("train", sim, train_end)
         train_summaries[threshold] = summary
@@ -158,7 +164,7 @@ def backtest_symbol(
             if best is None or expectancy > train_summaries[best]["expectancy_r"]:
                 best = threshold
     chosen = best if best is not None else base.min_score
-    cfg = StrategyConfig(**{**base.__dict__, "min_score": chosen})
+    cfg = replace(base, min_score=chosen)
     validation = simulate(symbol, candles_5m, candles_15m, cfg, train_end, validation_end)
     oos = simulate(symbol, candles_5m, candles_15m, cfg, validation_end, n)
     result.update({
@@ -172,8 +178,18 @@ def backtest_symbol(
     return result
 
 
+def compare_engines(symbol: str, candles_5m: list[Candle], candles_15m: list[Candle]) -> dict:
+    """Run the previous EMA engine and the EMA-free engine on the identical dataset and split."""
+    return {
+        "symbol": symbol,
+        "legacy_ema": backtest_symbol(symbol, candles_5m, candles_15m, legacy=True),
+        "ema_free": backtest_symbol(symbol, candles_5m, candles_15m, legacy=False),
+    }
+
+
 async def run_backtest(
     app_id: str, symbol: str, count: int, store: CandleStore | None = None, refresh: bool = True,
+    compare: bool = False,
 ) -> dict:
     store = store or CandleStore("candle-history.sqlite3")
     if refresh:
@@ -184,6 +200,8 @@ async def run_backtest(
                 print(f"warning: sync {symbol}/{granularity}s failed: {outcome['error']}")
     candles_5m = store.load(symbol, 300, count)
     candles_15m = store.load(symbol, 900, count // 3 + 50)
+    if compare:
+        return compare_engines(symbol, candles_5m, candles_15m)
     return backtest_symbol(symbol, candles_5m, candles_15m)
 
 
@@ -194,11 +212,12 @@ def main() -> None:
     parser.add_argument("--count", type=int, default=TARGET_CANDLES)
     parser.add_argument("--database", default="candle-history.sqlite3")
     parser.add_argument("--offline", action="store_true", help="use stored candles only")
+    parser.add_argument("--compare", action="store_true", help="compare legacy EMA engine with EMA-free engine")
     parser.add_argument("--output", default="backtest-results.json")
     args = parser.parse_args()
     store = CandleStore(args.database)
     results = [
-        asyncio.run(run_backtest(args.app_id, symbol, args.count, store, not args.offline))
+        asyncio.run(run_backtest(args.app_id, symbol, args.count, store, not args.offline, args.compare))
         for symbol in args.symbols
     ]
     with open(args.output, "w", encoding="utf-8") as output:
