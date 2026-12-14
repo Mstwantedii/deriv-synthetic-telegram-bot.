@@ -48,8 +48,11 @@ Codespaces can stop or suspend when idle; no Python change can guarantee command
 ## Backtest and tests
 
 ```bash
+pip install -r requirements-dev.txt
 python backtest.py --symbol 1HZ75V --count 15000
 pytest -q
 ```
+
+`python test_ws.py` is a manual connectivity check for Deriv's public WebSocket; it is not part of the `pytest` suite.
 
 Backtests use complete resampled candles, treat same-candle stop/target ambiguity as a stop first, and report expectancy, profit factor, and drawdown. They do not model spread, slippage, or all execution details. Backtests are historical estimates only; confirm data availability and verify strategy performance over a large out-of-sample sample before risking money.
