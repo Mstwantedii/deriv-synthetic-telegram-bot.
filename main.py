@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import math
 import os
 import re
@@ -11,9 +12,15 @@ from pathlib import Path
 import aiohttp
 from dotenv import load_dotenv
 
+from candle_store import GRANULARITIES, TARGET_CANDLES, CandleStore, sync_symbol
 from deriv_client import DerivClient, is_valid_app_id
 from performance import summarize_r
-from strategy import Candle, Signal, analyze_with_reason
+from strategy import (
+    CATEGORY_DATA_ERROR, CATEGORY_INSUFFICIENT, Analysis, Candle, Signal,
+    analyze_mtf, config_for,
+)
+
+log = logging.getLogger("bot")
 
 
 load_dotenv(override=True)
@@ -25,6 +32,7 @@ APP_ID_CONFIG_WARNING = bool(CONFIGURED_APP_ID and not is_valid_app_id(CONFIGURE
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 DATABASE_PATH = Path(os.getenv("RESULTS_DATABASE", "trade-results.sqlite3"))
+HISTORY_DATABASE_PATH = Path(os.getenv("HISTORY_DATABASE", "candle-history.sqlite3"))
 MONITOR_INTERVAL_SECONDS = max(60, int(os.getenv("MONITOR_INTERVAL_SECONDS", "60")))
 
 ALLOWED_ALIASES = {
@@ -171,18 +179,19 @@ def signal_keyboard(markets: list[dict]) -> dict | None:
 
 def format_signal(signal: Signal, market: dict) -> str:
     if signal.trigger_epoch > 0:
-        confirmed_at = datetime.fromtimestamp(signal.trigger_epoch + 900, timezone.utc)
+        interval = 300 if signal.timeframe == "5m" else 900
+        confirmed_at = datetime.fromtimestamp(signal.trigger_epoch + interval, timezone.utc)
         confirmation = f"{confirmed_at:%Y-%m-%d %H:%M UTC}"
     else:
         confirmation = "unavailable"
     return (
         f"{market['display_name']} — {signal.direction.upper()} setup\n"
-        f"Entry reference: {format_price(signal.entry, market)} (15m FVG midpoint)\n"
+        f"Entry reference: {format_price(signal.entry, market)} (zone retest reference)\n"
         f"Stop: {format_price(signal.stop, market)}\n"
         f"Target (3R): {format_price(signal.take_profit, market)}\n"
         "Planned reward:risk: at least 3:1 at configured precision, before spread/slippage\n"
-        "Timeframe: completed 15m candles only\n"
-        f"Confirmation candle closed: {confirmation}\n"
+        "Timeframe: completed 5m candles (15m bias) only\n"
+        f"Structure-break candle closed: {confirmation}\n"
         f"Conditions: {signal.reason}\n"
         "The reference may no longer be available. Check the current bid/ask, spread and "
         "broker price precision; "
@@ -193,6 +202,12 @@ def format_signal(signal: Signal, market: dict) -> str:
 class SignalBot:
     def __init__(self, database_path: str | Path | None = None) -> None:
         self.client = DerivClient(APP_ID, lambda *_: None)
+        history_path = (
+            Path(database_path).with_suffix(".history.sqlite3")
+            if database_path else HISTORY_DATABASE_PATH
+        )
+        self.store = CandleStore(history_path)
+        self.analyses: dict[str, tuple[Analysis, float]] = {}
         self.data_semaphore = asyncio.Semaphore(4)
         self.update_tasks: set[asyncio.Task] = set()
         self.monitor_wakeup = asyncio.Event()
@@ -302,19 +317,142 @@ class SignalBot:
                 return market
         return None
 
-    async def get_setup(self, market: dict) -> tuple[Signal | None, str, str]:
-        try:
-            async with self.data_semaphore:
-                candles = await self.client.get_candles(market["symbol"], 900, 240)
-        except Exception as exc:
-            return None, "", f"Deriv 15m candle request failed: {type(exc).__name__}: {exc}"
+    async def get_analysis(self, market: dict) -> tuple[Analysis, str]:
+        """Sync stored history, then analyze. Returns (analysis, data_error)."""
+        symbol = market["symbol"]
+        cfg = config_for(symbol)
+        async with self.data_semaphore:
+            syncs = {
+                granularity: await sync_symbol(self.client, self.store, symbol, granularity)
+                for granularity in GRANULARITIES
+            }
         now = time.time()
-        candles = [candle for candle in candles if candle.epoch + 900 <= now]
-        issue = history_error(candles, 900, 200, now)
-        if issue:
-            return None, "", f"Unreliable 15m data: {issue}"
-        signal, reason = analyze_with_reason(market["symbol"], candles)
-        return signal, reason, ""
+        c5 = self.store.load(symbol, 300, TARGET_CANDLES)
+        c15 = self.store.load(symbol, 900, TARGET_CANDLES)
+        failed = [f"{g // 60}m: {r['error']}" for g, r in syncs.items() if not r["ok"]]
+        analysis = Analysis(symbol)
+        error = ""
+        short = len(c5) < cfg.min_candles_5m or len(c15) < cfg.min_candles_15m
+        stale = None if short else (
+            history_error(c5, 300, cfg.min_candles_5m, now)
+            or history_error(c15, 900, cfg.min_candles_15m, now)
+        )
+        if failed and (short or stale):
+            error = "Deriv history request failed (" + "; ".join(failed) + ")"
+        elif stale:
+            error = f"Unreliable candle data: {stale}"
+        if error:
+            analysis.category = CATEGORY_DATA_ERROR
+            analysis.reasons.append(error)
+        else:
+            c15 = [c for c in c15 if c.epoch + 900 <= c5[-1].epoch + 300] if c5 else c15
+            analysis = analyze_mtf(symbol, c5, c15)
+        self.analyses[symbol] = (analysis, now)
+        log.info(
+            "%s -> %s [%s] score=%s bias=%s 5m=%d 15m=%d: %s",
+            symbol, analysis.state, analysis.category,
+            "n/a" if analysis.score is None else f"{analysis.score:.0f}",
+            analysis.bias, len(c5), len(c15), analysis.reason_text(),
+        )
+        return analysis, error
+
+    async def get_setup(self, market: dict) -> tuple[Signal | None, str, str]:
+        analysis, error = await self.get_analysis(market)
+        if error:
+            return None, "", error
+        reason = analysis.reason_text()
+        if analysis.category == CATEGORY_INSUFFICIENT:
+            return None, "", reason
+        return analysis.signal, reason if analysis.signal is None else "", ""
+
+    async def discover_markets(self) -> bool:
+        """Replace the fallback catalog with Deriv's active synthetic symbols when available."""
+        try:
+            symbols = await self.client.get_active_symbols()
+        except Exception as exc:
+            log.warning("active_symbols unavailable, keeping configured markets: %s", exc)
+            return False
+        found = []
+        for item in symbols:
+            alias = market_alias(item.get("display_name", ""))
+            if not alias or item.get("is_trading_suspended") or "synthetic" not in str(item.get("market", "synthetic")):
+                continue
+            found.append({
+                "alias": alias, "symbol": item["symbol"],
+                "display_name": item["display_name"], "pip": item.get("pip", 0.01),
+            })
+        if not found:
+            log.warning("active_symbols returned none of the allowed synthetic markets")
+            return False
+        self.market_catalog = sorted(found, key=lambda m: m["alias"])
+        self.market_catalog_is_fallback = False
+        self.market_catalog_error = None
+        return True
+
+    async def prefetch_history(self) -> None:
+        await self.discover_markets()
+        for market in await self.load_markets():
+            for granularity in GRANULARITIES:
+                result = await sync_symbol(self.client, self.store, market["symbol"], granularity)
+                log.info("history %s/%ss: %s", market["symbol"], granularity, result)
+
+    def history_report(self, markets: list[dict]) -> str:
+        lines = ["Historical candle store (completed candles):"]
+        for market in markets:
+            parts = []
+            for granularity in GRANULARITIES:
+                symbol = market["symbol"]
+                count = self.store.count(symbol, granularity)
+                bounds = self.store.bounds(symbol, granularity)
+                gaps = len(self.store.find_gaps(symbol, granularity)) if count else 0
+                status = self.store.sync_status(symbol, granularity)
+                span = (
+                    f"{datetime.fromtimestamp(bounds[0], timezone.utc):%m-%d %H:%M} → "
+                    f"{datetime.fromtimestamp(bounds[1], timezone.utc):%m-%d %H:%M}"
+                    if bounds else "no data"
+                )
+                if status["last_error"]:
+                    sync = "last sync FAILED: " + status["last_error"][:80]
+                elif status["last_success"]:
+                    sync = f"synced {datetime.fromtimestamp(status['last_success'], timezone.utc):%H:%M} UTC"
+                else:
+                    sync = "never synced"
+                parts.append(f"  {granularity // 60}m: {count}/{TARGET_CANDLES}, gaps {gaps}, {span}, {sync}")
+            lines.append(f"{market['alias']} ({market['symbol']})\n" + "\n".join(parts))
+        return "\n".join(lines)
+
+    async def market_status_report(self, markets: list[dict]) -> str:
+        async def one(market: dict) -> str:
+            analysis, error = await self.get_analysis(market)
+            symbol = market["symbol"]
+            c5_count = self.store.count(symbol, 300)
+            c15_count = self.store.count(symbol, 900)
+            last5 = self.store.bounds(symbol, 300)
+            try:
+                price = await self.client.get_latest_price(symbol)
+                price_text = f"{format_price(price, market)} (live)"
+            except Exception:
+                closes = self.store.load(symbol, 300, 1)
+                price_text = (
+                    f"{format_price(closes[-1].close, market)} (last completed 5m close)"
+                    if closes else "unavailable"
+                )
+            last_text = (
+                f"{datetime.fromtimestamp(last5[1], timezone.utc):%Y-%m-%d %H:%M} UTC" if last5 else "none"
+            )
+            score = "n/a" if analysis.score is None else f"{analysis.score:.0f}/100"
+            return (
+                f"{market['alias']} ({symbol}) — {analysis.state}\n"
+                f"  Price: {price_text}; last 5m candle: {last_text}\n"
+                f"  Candles: {c5_count} x 5m, {c15_count} x 15m\n"
+                f"  15m bias: {analysis.bias} (structure {analysis.structure})\n"
+                f"  5m setup: {analysis.setup}; confluence {score}\n"
+                f"  Data: {'ERROR' if error else 'OK'}; {analysis.category}\n"
+                f"  Why: {analysis.reason_text()[:260]}"
+            )
+
+        blocks = await asyncio.gather(*(one(market) for market in markets))
+        return "Market status:\n\n" + "\n\n".join(blocks)
 
     def save_setup(self, chat_id: int, market: dict, signal: Signal) -> tuple[int, bool]:
         if signal.trigger_epoch > 0:
@@ -538,7 +676,7 @@ class SignalBot:
                     )
                 else:
                     text = (
-                        "Initial automatic scan complete: no valid 15m setup found on the allowed pairs. "
+                        "Initial automatic scan complete: no valid setup found on the allowed pairs. "
                         "No entry is recommended; monitoring will check again."
                     )
                 await self.send_message(
@@ -562,8 +700,8 @@ class SignalBot:
             await self.send_message(
                 session,
                 chat_id,
-                f"{market['display_name']}: no valid 15m setup. "
-                f"First unmet condition in each direction: {reason}. "
+                f"{market['display_name']}: no valid setup. "
+                f"Why: {reason}. "
                 "No entry is recommended.",
             )
             return
@@ -649,7 +787,7 @@ class SignalBot:
                     f"SL {format_price(signal.stop, market)}, "
                     f"TP {format_price(signal.take_profit, market)} (3R)"
                 )
-        text = "Scan complete (15m candles only):\n" + "\n".join(lines)
+        text = "Scan complete (completed 5m candles, 15m bias):\n" + "\n".join(lines)
         if len(text) > 3900:
             text = text[:3850] + "\n…List shortened."
         if found:
@@ -667,7 +805,7 @@ class SignalBot:
                 text + ("\n\nSome markets could not be checked. " if has_errors else
                         "\n\nNo valid setup found. ")
                 + "No entry is recommended. "
-                "Choose a pair for a fresh 15m-only check?",
+                "Choose a pair for a fresh 5m/15m check?",
                 make_keyboard([[("Yes — choose pair", "setup:choose"), ("No", "dismiss")]]),
             )
 
@@ -801,7 +939,7 @@ class SignalBot:
             await self.send_message(
                 session,
                 chat_id,
-                f"Monitoring is ON. I’m starting a 15m-only scan now, then checking every "
+                f"Monitoring is ON. I’m starting a 5m/15m scan now, then checking every "
                 f"{MONITOR_INTERVAL_SECONDS // 60} minute(s) for new confirmed setups. "
                 f"{app_id_configuration_message()} It needs completed candles from Deriv.\n"
                 "Use /end to stop automatic scans or /status to check the feed.",
@@ -821,6 +959,15 @@ class SignalBot:
         if command == "/status":
             await self.show_monitor_status(session, chat_id)
             return
+        if command == "/history":
+            markets = await self.load_markets()
+            await self.send_message(session, chat_id, self.history_report(markets)[:4000])
+            return
+        if command == "/marketstatus":
+            await self.send_message(session, chat_id, "Checking all markets (syncing candles)...")
+            markets = await self.load_markets()
+            await self.send_message(session, chat_id, (await self.market_status_report(markets))[:4000])
+            return
         if command == "/help":
             await self.send_message(session, chat_id, (
                 "Deriv synthetic setup bot\n"
@@ -828,9 +975,11 @@ class SignalBot:
                 "/end — turn automatic monitoring OFF\n"
                 "/status — check monitoring and Deriv feed\n"
                 "/scan — choose a pair or scan all allowed pairs\n"
-                "/setup — choose a pair for a 15m-only setup\n"
+                "/setup — choose a pair for a 5m/15m setup\n"
                 "/result — record win/loss and review R\n"
                 "/markets — list supported pairs\n"
+                "/marketstatus — per-market diagnostics and why no signal\n"
+                "/history — stored candle counts and sync status\n"
                 "You can also send a pair name like V75 directly.\n\n"
                 "Allowed: v50, v75, v50s, v75s, jump50, jump75. "
                 "Removed: v10, v25, v100, v10s, v25s, v100s, v150s, jump10, jump25, jump100."
@@ -981,6 +1130,8 @@ class SignalBot:
                 {"command": "setup", "description": "Get a 15m setup for one market"},
                 {"command": "result", "description": "Record an outcome and view R results"},
                 {"command": "markets", "description": "List active supported pairs"},
+                {"command": "marketstatus", "description": "Per-market diagnostics and signal reasons"},
+                {"command": "history", "description": "Stored candle counts and sync status"},
             ]
         })
 
@@ -1069,11 +1220,13 @@ class SignalBot:
             )
         print("Starting Deriv setup bot.")
         monitor_task = asyncio.create_task(self.monitor_loop())
+        prefetch_task = asyncio.create_task(self.prefetch_history())
         try:
             await self.poll_telegram()
         finally:
             monitor_task.cancel()
-            await asyncio.gather(monitor_task, return_exceptions=True)
+            prefetch_task.cancel()
+            await asyncio.gather(monitor_task, prefetch_task, return_exceptions=True)
             for task in self.update_tasks:
                 task.cancel()
             if self.update_tasks:
@@ -1081,11 +1234,16 @@ class SignalBot:
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     bot = SignalBot()
     try:
         asyncio.run(bot.run())
     finally:
         bot.db.close()
+        bot.store.close()
 
 
 if __name__ == "__main__":

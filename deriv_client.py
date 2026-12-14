@@ -93,6 +93,82 @@ class DerivClient:
                 ))
             return candles
 
+    async def get_latest_price(self, symbol: str) -> float:
+        websocket = await self.connect()
+        async with websocket:
+            request_id = self._next_id()
+            await websocket.send(json.dumps({
+                "ticks_history": symbol, "style": "ticks", "count": 1,
+                "end": "latest", "req_id": request_id,
+            }))
+            message = await self.receive_response(websocket, request_id)
+            prices = message.get("history", {}).get("prices", [])
+            if not prices:
+                raise RuntimeError("no tick returned")
+            return float(prices[-1])
+
+    @staticmethod
+    def _parse_candles(items: list[dict]) -> list[Candle]:
+        return [
+            Candle(
+                epoch=int(item["epoch"]), open=float(item["open"]), high=float(item["high"]),
+                low=float(item["low"]), close=float(item["close"]),
+            )
+            for item in items
+        ]
+
+    async def get_candles_history(
+        self,
+        symbol: str,
+        granularity: int,
+        count: int,
+        since_epoch: int | None = None,
+        end_epoch: int | None = None,
+        page_size: int = 1000,
+        retries: int = 3,
+    ) -> list[Candle]:
+        """Page backwards with ticks_history (candles) until `count` candles are
+        collected, `since_epoch` is reached, or Deriv has no older data.
+        Returns candles sorted oldest-first with duplicates removed."""
+        collected: dict[int, Candle] = {}
+        end: int | str = end_epoch if end_epoch is not None else "latest"
+        last_error: Exception | None = None
+        for attempt in range(retries):
+            try:
+                websocket = await self.connect()
+                async with websocket:
+                    while len(collected) < count:
+                        request_id = self._next_id()
+                        await websocket.send(json.dumps({
+                            "ticks_history": symbol,
+                            "style": "candles",
+                            "adjust_start_time": 1,
+                            "count": min(page_size, count - len(collected)),
+                            "granularity": granularity,
+                            "end": end,
+                            "req_id": request_id,
+                        }))
+                        message = await self.receive_response(websocket, request_id)
+                        page = self._parse_candles(message.get("candles", []))
+                        fresh = [c for c in page if c.epoch not in collected]
+                        if not fresh:
+                            break
+                        collected.update((c.epoch, c) for c in fresh)
+                        oldest = min(c.epoch for c in fresh)
+                        if since_epoch is not None and oldest <= since_epoch:
+                            break
+                        end = oldest - 1
+                return sorted(collected.values(), key=lambda c: c.epoch)
+            except (OSError, RuntimeError, asyncio.TimeoutError, websockets.WebSocketException) as exc:
+                last_error = exc
+                if isinstance(exc, RuntimeError) and "Deriv API error" in str(exc):
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(
+            f"history request failed after {retries} attempts: "
+            f"{type(last_error).__name__}: {last_error}"
+        )
+
     async def subscribe(self, symbol: str, granularity: int) -> None:
         websocket = await self.connect()
         async with websocket:

@@ -15,6 +15,10 @@ def summarize_r(values: Iterable[float]) -> dict[str, float | int | None]:
         peak = max(peak, equity)
         max_drawdown = max(max_drawdown, peak - equity)
     decisive = wins + losses
+    streak = max_streak = 0
+    for value in trades:
+        streak = streak + 1 if value < 0 else 0
+        max_streak = max(max_streak, streak)
     return {
         "trades": len(trades),
         "wins": wins,
@@ -25,4 +29,7 @@ def summarize_r(values: Iterable[float]) -> dict[str, float | int | None]:
         "expectancy_r": net_r / len(trades) if trades else None,
         "profit_factor": gross_profit / gross_loss if gross_loss else None,
         "max_drawdown_r": max_drawdown,
+        "max_consecutive_losses": max_streak,
+        "avg_win_r": gross_profit / wins if wins else None,
+        "avg_loss_r": -gross_loss / losses if losses else None,
     }
