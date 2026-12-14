@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from statistics import fmean
 from typing import Optional, Sequence
 
@@ -22,6 +22,11 @@ class Signal:
     reason: str
     timeframe: str = "15m"
     trigger_epoch: int = 0
+    components: dict = field(default_factory=dict, compare=False)
+    grade: str = ""
+    score: Optional[float] = None
+    setup: str = ""
+    pattern: str = ""
 
 
 def ema(values: Sequence[float], period: int) -> Optional[float]:
@@ -598,12 +603,39 @@ def analyze_mtf(
         direction, symbol, entry, stop, take_profit,
         "5m " + result.setup + f" | 15m {bias} | grade {result.grade} | confluence {score:.0f}: " + ", ".join(detail),
         timeframe="5m", trigger_epoch=c5[break_index].epoch,
+        components=dict(components), grade=result.grade, score=score,
+        setup=result.setup, pattern=pattern or "",
     )
     result.state = direction.upper()
     result.category = CATEGORY_SETUP
     notes.append(f"core structure valid with {len(confirmed)} confirmation(s); grade {result.grade}")
     log.info("%s %s score=%.0f %s", symbol, result.state, score, result.setup)
     return result
+
+
+def next_step(analysis: "Analysis") -> str:
+    """Plain-language guidance on what has to happen before this instrument can qualify."""
+    text = f"{analysis.setup} {analysis.reason_text()}".lower()
+    if analysis.category == CATEGORY_CONFLICT:
+        return "Wait for the 15m structure to re-form (a new higher-high/higher-low or lower-low/lower-high sequence)."
+    if analysis.category == CATEGORY_INSUFFICIENT:
+        return "Wait for more candle history to load (/history shows progress)."
+    if analysis.category in (CATEGORY_DATA_ERROR, CATEGORY_INDICATOR):
+        return "Data problem, not a market signal: check /status and the bot logs."
+    if analysis.category == CATEGORY_RISK:
+        return "Structure is valid but the stop distance fails risk limits; wait for a tighter entry zone."
+    if analysis.bias == "neutral":
+        return "Wait for a clear 15m trend (HH/HL or LH/LL) before looking for a 5m trigger."
+    if "unconfirmed" in text:
+        return "Core is valid; waiting for one more confirmation (sweep, displacement, premium/discount, 15m zone, candlestick, inverse level)."
+    if "without rejection" in text:
+        return "Price is in the zone; waiting for a candle that closes in the trade direction."
+    if "awaiting retest" in text:
+        return "Structure broke; waiting for price to return to the FVG/order block and close with a rejection candle."
+    if "bos/choch" in text or "structure break" in text:
+        direction = "above the last swing high" if analysis.bias == "bullish" else "below the last swing low"
+        return f"Waiting for a 5m close {direction} (BOS/CHoCH) in the 15m {analysis.bias} direction."
+    return "Waiting for the remaining structural conditions."
 
 
 def _score(components: dict[str, bool], weights: dict[str, int]) -> float:

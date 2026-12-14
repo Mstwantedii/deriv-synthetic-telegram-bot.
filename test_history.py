@@ -7,6 +7,7 @@ import pytest
 
 import deriv_client
 import strategy
+from strategy import next_step
 from backtest import (
     ExecutionModel, compare_symbol, exit_for_candle, fill_position, resample, simulate,
 )
@@ -426,3 +427,21 @@ def test_precision_gates_reject_unconfirmed_setups_and_missing_rejection() -> No
     bearish_close = c5[:-1] + [Candle(last.epoch, last.close, last.high, last.low, last.close - 0.0001)]
     result = analyze_mtf("R_75", bearish_close, split(bearish_close)[1])
     assert result.state == "WAIT" and "rejection" in result.reason_text()
+
+
+def test_signal_and_wait_messages_break_the_setup_down() -> None:
+    import main
+    market = {"display_name": "Volatility 75 Index", "symbol": "R_75", "alias": "v75", "pip": 0.01}
+    buy = analyze_mtf("R_75", *split(bullish_scenario()))
+    text = main.format_signal(buy.signal, market)
+    assert text.startswith("🟢 BUY SIGNAL") and "Technical analysis" in text
+    assert "15M: Bullish structure" in text and "Stop loss:" in text and "Take profit:" in text
+    assert "EMA" not in text and "Setup quality: Grade" in text
+
+    waiting = analyze_mtf("R_75", *split(bullish_scenario()[:-2]))
+    wait_text = main.format_wait(waiting, market)
+    assert wait_text.startswith("⏳ WAIT") and "Checklist:" in wait_text and "✅ 15M bias" in wait_text
+    assert "Next: Structure broke; waiting for price to return" in wait_text
+
+    conflict = analyze_mtf("R_75", *split(bullish_scenario())[:1], [])
+    assert "Wait for" in next_step(conflict) or "Data" in next_step(conflict)

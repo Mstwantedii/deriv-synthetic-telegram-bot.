@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
@@ -17,7 +18,7 @@ from deriv_client import DerivClient, is_valid_app_id
 from performance import summarize_r
 from strategy import (
     CATEGORY_DATA_ERROR, CATEGORY_INSUFFICIENT, Analysis, Candle, Signal,
-    analyze_mtf, config_for,
+    analyze_mtf, config_for, next_step,
 )
 
 log = logging.getLogger("bot")
@@ -136,16 +137,7 @@ def snap_signal_to_market(signal: Signal, market: dict) -> Signal:
         target = (entry - 3 * risk).quantize(quantum, rounding=ROUND_FLOOR)
     if risk <= 0:
         raise ValueError("Rounded stop must remain beyond the entry price.")
-    return Signal(
-        signal.direction,
-        signal.symbol,
-        float(entry),
-        float(stop),
-        float(target),
-        signal.reason,
-        signal.timeframe,
-        signal.trigger_epoch,
-    )
+    return replace(signal, entry=float(entry), stop=float(stop), take_profit=float(target))
 
 
 def make_keyboard(rows: list[list[tuple[str, str]]]) -> dict:
@@ -184,19 +176,73 @@ def format_signal(signal: Signal, market: dict) -> str:
         confirmation = f"{confirmed_at:%Y-%m-%d %H:%M UTC}"
     else:
         confirmation = "unavailable"
+    buy = signal.direction == "buy"
+    side = "Bullish" if buy else "Bearish"
+    c = signal.components
+    bullets = [f"15M: {side} structure"]
+    if c.get("sweep"):
+        bullets.append("5M: Liquidity sweep detected")
+    kind = "CHoCH" if "CHoCH" in signal.setup else "BOS"
+    bullets.append(f"5M: {side} {kind}")
+    if c.get("displacement"):
+        bullets.append("5M: Displacement (strong impulse candle)")
+    zone = "Fair Value Gap" if "FVG" in signal.setup else "Order Block"
+    bullets.append(f"5M: {zone} retest with rejection candle")
+    if c.get("premium_discount"):
+        bullets.append(f"15M: Price in {'discount' if buy else 'premium'} zone")
+    if c.get("htf_zone"):
+        bullets.append(f"15M: At {'demand' if buy else 'supply'} zone / swing level")
+    if c.get("inverse_level"):
+        bullets.append("15M: Inverse key level (flipped S/R) agrees with the entry")
+    if c.get("breakout_retest"):
+        bullets.append("5M: Breakout and retest")
+    if c.get("candlestick"):
+        bullets.append(f"5M: Candlestick confirmation ({signal.pattern})" if signal.pattern else "5M: Candlestick confirmation")
+    if c.get("rsi"):
+        bullets.append("RSI: Minor supporting confirmation")
+    quality = (
+        f"Grade {signal.grade} ({signal.score:.0f}/100 weighted confluence)"
+        if signal.score is not None else "unavailable"
+    )
     return (
-        f"{market['display_name']} — {signal.direction.upper()} setup\n"
-        f"Entry reference: {format_price(signal.entry, market)} (zone retest reference)\n"
-        f"Stop: {format_price(signal.stop, market)}\n"
-        f"Target (3R): {format_price(signal.take_profit, market)}\n"
-        "Planned reward:risk: at least 3:1 at configured precision, before spread/slippage\n"
-        "Timeframe: completed 5m candles (15m bias) only\n"
+        f"{'🟢' if buy else '🔴'} {signal.direction.upper()} SIGNAL\n"
+        f"Instrument: {market['display_name']}\n"
+        f"Entry timeframe: {'5' if signal.timeframe == '5m' else '15'} Minute (15 Minute bias)\n"
+        f"Market bias: {side}\n"
+        "\nTechnical analysis\n"
+        + "\n".join(f"  • {b}" for b in bullets)
+        + f"\n\nSetup quality: {quality}\n"
+        f"Entry: {format_price(signal.entry, market)} (zone retest reference)\n"
+        f"Stop loss: {format_price(signal.stop, market)}\n"
+        f"Take profit: {format_price(signal.take_profit, market)} (3R)\n"
         f"Structure-break candle closed: {confirmation}\n"
-        f"Conditions: {signal.reason}\n"
-        "The reference may no longer be available. Check the current bid/ask, spread and "
+        "\nThe reference may no longer be available. Check the current bid/ask, spread and "
         "broker price precision; "
         "a different fill changes the risk/reward. Setups are not guarantees; no trade was placed."
     )
+
+
+CHECKLIST = (
+    ("htf_bias", "15M bias"), ("structure_break", "5M BOS/CHoCH"), ("zone_retest", "FVG/OB retest"),
+    ("sweep", "Liquidity sweep"), ("displacement", "Displacement"), ("premium_discount", "Premium/discount"),
+    ("htf_zone", "15M zone"), ("candlestick", "Candlestick"), ("inverse_level", "Inverse level"),
+)
+
+
+def format_wait(analysis, market: dict) -> str:
+    bias = {"bullish": "Bullish", "bearish": "Bearish"}.get(analysis.bias, analysis.bias.capitalize())
+    lines = [f"⏳ WAIT — {market['display_name']}", f"15M bias: {bias}"]
+    if analysis.components:
+        marks = [
+            f"{'✅' if analysis.components.get(key) else '❌'} {label}"
+            for key, label in CHECKLIST if key in analysis.components
+        ]
+        lines.append("Checklist: " + "  ".join(marks))
+        lines.append(f"Confluence so far: {analysis.score:.0f}/100" if analysis.score is not None else "")
+    lines.append(f"Why not now: {analysis.reason_text()}")
+    lines.append(f"Next: {next_step(analysis)}")
+    lines.append("No entry is recommended.")
+    return "\n".join(line for line in lines if line)
 
 
 class SignalBot:
@@ -448,7 +494,8 @@ class SignalBot:
                 f"  15m bias: {analysis.bias} (structure {analysis.structure})\n"
                 f"  5m setup: {analysis.setup}; confluence {score}\n"
                 f"  Data: {'ERROR' if error else 'OK'}; {analysis.category}\n"
-                f"  Why: {analysis.reason_text()[:260]}"
+                f"  Why: {analysis.reason_text()[:260]}\n"
+                f"  Next: {next_step(analysis)}"
             )
 
         blocks = await asyncio.gather(*(one(market) for market in markets))
@@ -700,9 +747,9 @@ class SignalBot:
             await self.send_message(
                 session,
                 chat_id,
-                f"{market['display_name']}: no valid setup. "
-                f"Why: {reason}. "
-                "No entry is recommended.",
+                format_wait(self.analyses[market["symbol"]][0], market)
+                if market["symbol"] in self.analyses
+                else f"{market['display_name']}: no valid setup. Why: {reason}. No entry is recommended.",
             )
             return
         try:
