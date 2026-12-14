@@ -162,6 +162,7 @@ class StrategyConfig:
     rsi_oversold: float = 25.0
     displacement_atr: float = 1.5
     break_displacement_atr: float = 1.0
+    inverse_levels: bool = True  # role-reversal key levels (broken resistance -> support and vice versa)
     legacy_ema: bool = False  # previous EMA-based engine, kept only for comparison backtests
 
 
@@ -174,13 +175,19 @@ SYMBOL_OVERRIDES: dict[str, dict] = {
 SCORE_WEIGHTS = {
     "htf_bias": 20, "sweep": 15, "structure_break": 15, "displacement": 10, "fvg": 10,
     "order_block": 10, "zone_retest": 10, "premium_discount": 10, "htf_zone": 10,
-    "candlestick": 5, "breakout_retest": 5, "rsi": 5,
+    "candlestick": 5, "breakout_retest": 5, "inverse_level": 5, "rsi": 5,
 }
 LEGACY_SCORE_WEIGHTS = {
     "htf_bias": 25, "sweep": 15, "structure_break": 15, "fvg": 10, "order_block": 10,
     "zone_retest": 10, "htf_zone": 10, "candlestick": 5, "breakout_retest": 5,
     "ema": 5, "rsi": 5,
 }
+
+
+def weights_for(cfg: "StrategyConfig") -> dict[str, int]:
+    if cfg.legacy_ema:
+        return LEGACY_SCORE_WEIGHTS
+    return {k: v for k, v in SCORE_WEIGHTS.items() if k != "inverse_level" or cfg.inverse_levels}
 
 
 def config_for(symbol: str, base: StrategyConfig | None = None) -> StrategyConfig:
@@ -366,6 +373,22 @@ def candlestick_pattern(candles: Sequence[Candle], direction: str) -> Optional[s
     return None
 
 
+def inverse_levels(candles_15m: Sequence[Candle], cfg: StrategyConfig, direction: str) -> list[float]:
+    """Role-reversal levels from 15m swings. For buys: a swing high that was broken by a
+    15m close and has held above since (now support). For sells: the mirror. Uses only
+    swings already confirmed and closes after them, so it is free of look-ahead."""
+    highs, lows = find_swings(candles_15m, cfg.swing_k)
+    source = highs if direction == "buy" else lows
+    found = []
+    for index, level in source[-8:]:
+        later = candles_15m[index + cfg.swing_k + 1:]
+        beyond = (lambda c: c.close > level) if direction == "buy" else (lambda c: c.close < level)
+        first = next((i for i, c in enumerate(later) if beyond(c)), None)
+        if first is not None and all(beyond(c) for c in later[first:]):
+            found.append(level)
+    return found
+
+
 def breakout_retest(candles, levels: list[float], direction: str, atr_value: float, window: int) -> Optional[float]:
     last = candles[-1]
     recent = candles[-window:]
@@ -411,7 +434,7 @@ def analyze_mtf(
         result.category = CATEGORY_INDICATOR
         result.reasons.append("indicator calculation failed (ATR/RSI unavailable or zero range)")
         return result
-    weights = LEGACY_SCORE_WEIGHTS if cfg.legacy_ema else SCORE_WEIGHTS
+    weights = weights_for(cfg)
 
     bias, structure, ema_dir = htf_bias(c15, cfg)
     result.bias, result.structure = bias, structure
@@ -506,7 +529,18 @@ def analyze_mtf(
     )
     components["rsi"] = rsi_ok
 
-    entry = min(max(c5[-1].close, zone_low), zone_high)
+    entry_low, entry_high = zone_low, zone_high
+    if cfg.inverse_levels and not cfg.legacy_ema:
+        band = [
+            (max(zone_low, lv - 0.25 * atr5), min(zone_high, lv + 0.25 * atr5))
+            for lv in inverse_levels(c15, cfg, direction)
+        ]
+        band = [(lo, hi) for lo, hi in band if lo <= hi]
+        components["inverse_level"] = bool(band)
+        if band:
+            # tighten the entry to where the zone and the flipped level agree
+            entry_low, entry_high = band[-1]
+    entry = min(max(c5[-1].close, entry_low), entry_high)
     if direction == "buy":
         anchor = min(zone_low, sweep[1]) if sweep else zone_low
         stop = anchor - cfg.stop_atr_buffer * atr5
@@ -550,6 +584,6 @@ def _score(components: dict[str, bool], weights: dict[str, int]) -> float:
 
 
 def _finish(result: Analysis, cfg: StrategyConfig, components: dict, _unused) -> Analysis:
-    weights = LEGACY_SCORE_WEIGHTS if cfg.legacy_ema else SCORE_WEIGHTS
+    weights = weights_for(cfg)
     result.score = _score(components, weights)
     return result

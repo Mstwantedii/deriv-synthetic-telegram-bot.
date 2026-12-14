@@ -7,7 +7,10 @@ import pytest
 
 import deriv_client
 import strategy
-from backtest import backtest_symbol, compare_engines, exit_for_candle, resample, simulate
+from backtest import (
+    ExecutionModel, compare_symbol, exit_for_candle, fill_position, resample, simulate,
+)
+from validation import clean_candles, render_report, tag_regime, trade_stats, wilson_interval
 from candle_store import CandleStore, sync_symbol
 from deriv_client import DerivClient
 from main import FALLBACK_MARKETS, SignalBot
@@ -223,19 +226,6 @@ def test_client_retries_then_reports_failure(monkeypatch) -> None:
     assert len(attempts) == 3
 
 
-def test_backtest_has_no_same_candle_lookahead_and_chronological_split() -> None:
-    long = bullish_scenario()
-    c5, c15 = split(long)
-    sim = simulate("R_75", c5, c15, StrategyConfig())
-    assert sim["open_at_end"] and not sim["trades"]  # signal on the last candle: no exit candle exists yet
-
-    result = backtest_symbol("R_75", c5, c15)
-    assert result["train"]["candles"] + result["validation"]["candles"] + result["out_of_sample"]["candles"] == len(c5)
-    assert exit_for_candle(
-        {"direction": "buy", "entry": 100, "stop": 99, "take_profit": 103}, Candle(0, 100, 104, 100, 103)
-    )["realized_r"] == 3
-
-
 def test_bot_analysis_history_and_marketstatus_reports(tmp_path, monkeypatch) -> None:
     scenario = bullish_scenario()
     c5, c15 = split(scenario)
@@ -307,8 +297,114 @@ def test_broken_15m_structure_is_reported_as_conflict_not_traded() -> None:
     assert (bias, structure) == ("conflict", "bullish") and "swing low" in detail
 
 
-def test_compare_engines_uses_identical_dataset() -> None:
+def test_entry_is_filled_at_next_candle_open_never_on_signal_candle() -> None:
     c5, c15 = split(bullish_scenario())
-    both = compare_engines("R_75", c5, c15)
-    assert both["legacy_ema"]["engine"] == "legacy_ema" and both["ema_free"]["engine"] == "ema_free"
-    assert both["legacy_ema"]["candles_5m"] == both["ema_free"]["candles_5m"] == len(c5)
+    pending = {"direction": "buy", "stop": 100.0, "take_profit": 106.0, "signal_epoch": 0}
+    nxt = Candle(300, 102.0, 107.0, 101.0, 106.5)
+    position = fill_position(pending, nxt, ExecutionModel(0.0))
+    assert position["entry"] == 102.0 and position["entry_epoch"] == 300
+
+    sim = simulate("R_75", c5, c15, StrategyConfig())
+    assert sim["open_at_end"] and not sim["trades"]  # signal on the final candle: no later candle to fill on
+
+
+def test_spread_hurts_both_sides_and_stop_wins_same_candle_ties() -> None:
+    model = ExecutionModel(spread_bps=100)  # 1% full spread
+    buy = fill_position({"direction": "buy", "stop": 90.0, "take_profit": 130.0}, Candle(0, 100, 101, 99, 100), model)
+    sell = fill_position({"direction": "sell", "stop": 110.0, "take_profit": 70.0}, Candle(0, 100, 101, 99, 100), model)
+    assert buy["entry"] > 100 > sell["entry"]
+
+    both = {"direction": "buy", "entry": 100.0, "stop": 99.0, "take_profit": 102.0}
+    assert exit_for_candle(both, Candle(0, 100, 103, 98, 100))["realized_r"] == -1
+    target = {"direction": "buy", "entry": 100.0, "stop": 99.0, "take_profit": 102.0}
+    assert exit_for_candle(target, Candle(0, 100, 102.5, 99.5, 102), 0.0)["realized_r"] == 2
+    assert exit_for_candle(target, Candle(0, 100, 102.05, 99.5, 102), 0.1) is None  # bid never reached target
+
+
+def test_invalid_stops_and_targets_are_rejected_not_traded() -> None:
+    inverted_stop = {"direction": "buy", "stop": 105.0, "take_profit": 110.0}
+    assert fill_position(inverted_stop, Candle(0, 100, 101, 99, 100), ExecutionModel()) is None
+    zero_reward = {"direction": "sell", "stop": 105.0, "take_profit": 100.0}
+    assert fill_position(zero_reward, Candle(0, 100, 101, 99, 100), ExecutionModel()) is None
+
+
+def test_duplicate_and_missing_candles_are_cleaned_and_reported() -> None:
+    candles = [Candle(i * 300, 1, 2, 0.5, 1.5) for i in (0, 1, 2, 5, 6)]
+    candles += [Candle(300, 1, 2, 0.5, 1.8), Candle(9000, float("nan"), 2, 0.5, 1)]
+    clean, report = clean_candles(candles, 300)
+    assert [c.epoch for c in clean] == [0, 300, 600, 1500, 1800]
+    assert report["duplicates_removed"] == 1 and report["invalid_removed"] == 1
+    assert report["gap_count"] == 1 and report["missing_candles"] == 2
+    assert next(c for c in clean if c.epoch == 300).close == 1.8  # last duplicate wins
+
+
+def test_simulation_refuses_to_trade_across_missing_candles() -> None:
+    scenario = bullish_scenario()
+    gapped = scenario[:-5] + [Candle(c.epoch + 300, c.open, c.high, c.low, c.close) for c in scenario[-5:]]
+    c15 = [c for c in resample(scenario, 900) if c.epoch + 900 <= gapped[-1].epoch + 300]
+    sim = simulate("R_75", gapped, c15, StrategyConfig())
+    assert sim["skipped"].get("gap_in_recent_window", 0) > 0
+    assert not sim["trades"] and not sim["open_at_end"]
+
+
+def test_compare_symbol_uses_identical_data_and_labels_backtest() -> None:
+    c5, c15 = split(bullish_scenario())
+    c5 = c5 + c5[-3:]  # duplicate timestamps must not change the dataset both engines see
+    both = compare_symbol("R_75", c5, c15, spread_bps=2.0)
+    assert both["result_type"] == "backtest" and "NOT live" in both["disclaimer"]
+    assert set(both["engines"]) == {"legacy_ema", "ema_free", "ema_free_no_inverse"}
+    assert both["dataset"]["5m"]["duplicates_removed"] == 3
+    seen = {engine["segments"]["train"]["candles"] + engine["segments"]["validation"]["candles"]
+            + engine["segments"]["out_of_sample"]["candles"] for engine in both["engines"].values()}
+    assert seen == {both["dataset"]["5m"]["usable"]}
+
+
+def test_insufficient_history_is_reported_instead_of_a_result() -> None:
+    c5, c15 = split(base_candles(200))
+    result = compare_symbol("R_75", c5, c15)
+    assert "insufficient history" in result["error"] and "engines" not in result
+
+
+def test_small_samples_are_flagged_and_never_called_reliable() -> None:
+    trades = [{"realized_r": 3.0, "planned_rr": 3.0}] * 5 + [{"realized_r": -1.0, "planned_rr": 3.0}]
+    stats = trade_stats(trades)
+    assert not stats["sample_ok"] and "INSUFFICIENT SAMPLE" in stats["sample_note"]
+    low, high = wilson_interval(5, 6)
+    assert low < 50 < 100 and high <= 100  # a 5/6 record is statistically very uncertain
+    assert trade_stats([{"realized_r": 1.0, "planned_rr": 3.0}] * 40)["sample_ok"]
+
+
+def test_regime_tags_use_only_data_up_to_the_signal_candle() -> None:
+    candles = base_candles(900)
+    altered = candles[:600] + [Candle(c.epoch, 1, 2, 0.5, 1) for c in candles[600:]]
+    assert tag_regime(candles, 599) == tag_regime(altered, 599)
+    assert set(tag_regime(candles, 599)) == {"trend", "volatility"}
+
+
+def test_inverse_key_level_is_detected_after_resistance_flips_to_support() -> None:
+    cfg = StrategyConfig()
+    swing = [Candle(i * 900, 100, 100.2, 99.8, 100) for i in range(30)]
+    swing[10] = Candle(10 * 900, 100, 105, 99.8, 100)           # swing high 105
+    flipped = swing[:15] + [Candle(i * 900, 106, 106.3, 105.5, 106) for i in range(15, 30)]
+    assert 105 in strategy.inverse_levels(flipped, cfg, "buy")
+    failed = flipped[:25] + [Candle(25 * 900, 106, 106.3, 103, 104)] + flipped[26:]
+    assert 105 not in strategy.inverse_levels(failed, cfg, "buy")  # closed back below: not a held flip
+    assert 105 not in strategy.inverse_levels(flipped, cfg, "sell")
+
+
+def test_conflicting_structure_blocks_a_trade_without_mocks() -> None:
+    c5, c15 = split(bullish_scenario())
+    last = c15[-1]
+    broken = c15[:-1] + [Candle(last.epoch, last.open, last.high, 50, 50)]
+    result = analyze_mtf("R_75", c5, broken)
+    assert result.category == CATEGORY_CONFLICT and result.signal is None
+
+
+def test_report_marks_backtest_and_low_samples_per_symbol() -> None:
+    c5, c15 = split(bullish_scenario())
+    results = [compare_symbol("R_75", c5, c15, spread_bps=s) for s in (0.0, 2.0)]
+    meta = {"engines": ["legacy_ema", "ema_free", "ema_free_no_inverse"], "spread_bps": [0.0, 2.0], "fixed_min_score": None}
+    report = render_report(results, meta)
+    assert "BACKTEST — historical simulation only" in report
+    assert "## R_75 — spread 0.0 bps" in report and "## R_75 — spread 2.0 bps" in report
+    assert "LOW SAMPLE" in report and "Pooled hold-out summary (secondary" in report

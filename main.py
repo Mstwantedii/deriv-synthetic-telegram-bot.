@@ -847,7 +847,7 @@ class SignalBot:
             )
 
         return (
-            "Performance log (small samples are not predictive):\n"
+            "Live/forward results recorded in this bot (NOT backtest; small samples are not predictive):\n"
             + line("Actual exit prices", actual)
             + "\n"
             + line("Declared TP/SL hits", declared)
