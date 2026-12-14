@@ -5,7 +5,8 @@ import time
 
 from deriv_client import DerivClient
 from performance import summarize_r
-from strategy import Candle, analyze
+from candle_store import GRANULARITIES, TARGET_CANDLES, CandleStore, sync_symbol
+from strategy import Candle, StrategyConfig, analyze_mtf, config_for
 
 
 def resample(candles: list[Candle], seconds: int) -> list[Candle]:
@@ -56,68 +57,154 @@ def exit_for_candle(position: dict, candle: Candle) -> dict | None:
     }
 
 
-async def run_backtest(app_id: str, symbol: str, count: int) -> dict:
-    client = DerivClient(app_id, lambda *args: None)
-    candles_5m = await client.get_candles(symbol, 300, count)
-    now = time.time()
-    candles_5m = [candle for candle in candles_5m if candle.epoch + 300 <= now]
-    candles_15m = resample(candles_5m, 900)
-    trades = []
-    active = None
-
-    for index, current in enumerate(candles_5m):
+def simulate(
+    symbol: str,
+    candles_5m: list[Candle],
+    candles_15m: list[Candle],
+    config: StrategyConfig,
+    start: int = 0,
+    end: int | None = None,
+) -> dict:
+    """Walk 5m candles chronologically over [start, end). Each decision sees only candles
+    that had closed by then; entries are evaluated from the NEXT candle onward."""
+    end = len(candles_5m) if end is None else end
+    trades, taken, active = [], set(), None
+    ready_15m = 0
+    first = max(start, config.min_candles_5m - 1)
+    for index in range(first, end):
+        current = candles_5m[index]
         if active is not None:
             result = exit_for_candle(active, current)
             if result:
-                trades.append({**active, **result})
+                trades.append({**active, **result, "exit_epoch": current.epoch})
                 active = None
             continue
-
-        epoch = current.epoch
-        history_15m = [c for c in candles_15m if c.epoch + 900 <= epoch + 300]
-        if len(history_15m) < 200:
+        close_time = current.epoch + 300
+        while ready_15m < len(candles_15m) and candles_15m[ready_15m].epoch + 900 <= close_time:
+            ready_15m += 1
+        analysis = analyze_mtf(
+            symbol,
+            candles_5m[max(0, index - 399):index + 1],
+            candles_15m[max(0, ready_15m - 400):ready_15m],
+            config,
+        )
+        signal = analysis.signal
+        if signal is None or (signal.direction, signal.trigger_epoch) in taken:
             continue
-        signal = analyze(symbol, history_15m[-240:])
-        if signal:
-            active = {
-                "direction": signal.direction,
-                "entry_epoch": current.epoch,
-                "entry": signal.entry,
-                "stop": signal.stop,
-                "take_profit": signal.take_profit,
-            }
-            result = exit_for_candle(active, current)
-            if result:
-                trades.append({**active, **result})
-                active = None
+        taken.add((signal.direction, signal.trigger_epoch))
+        active = {
+            "direction": signal.direction,
+            "entry_epoch": current.epoch,
+            "entry": signal.entry,
+            "stop": signal.stop,
+            "take_profit": signal.take_profit,
+            "planned_rr": abs(signal.take_profit - signal.entry) / abs(signal.entry - signal.stop),
+            "score": analysis.score,
+        }
+    return {"trades": trades, "open_at_end": active is not None}
 
-    stats = summarize_r(trade["realized_r"] for trade in trades)
+
+def summarize_segment(name: str, sim: dict, candles: int) -> dict:
+    stats = summarize_r(trade["realized_r"] for trade in sim["trades"])
+    planned = [trade["planned_rr"] for trade in sim["trades"]]
     return {
-        "symbol": symbol,
-        "closed_trades": len(trades),
+        "segment": name,
+        "candles": candles,
+        "valid_setups": len(sim["trades"]) + int(sim["open_at_end"]),
+        "closed_trades": stats["trades"],
         "wins": stats["wins"],
         "losses": stats["losses"],
-        "breakeven": stats["breakeven"],
-        "win_rate": round(stats["win_rate"], 2) if stats["win_rate"] is not None else None,
-        "expectancy_r": round(stats["expectancy_r"], 4) if stats["expectancy_r"] is not None else None,
-        "profit_factor": round(stats["profit_factor"], 4) if stats["profit_factor"] is not None else None,
-        "max_drawdown_r": round(stats["max_drawdown_r"], 4),
-        "net_r": round(stats["net_r"], 4),
-        "trades": trades,
+        "win_rate": _round(stats["win_rate"], 2),
+        "profit_factor": _round(stats["profit_factor"], 3),
+        "max_drawdown_r": _round(stats["max_drawdown_r"], 3),
+        "avg_planned_rr": _round(sum(planned) / len(planned), 3) if planned else None,
+        "avg_win_r": _round(stats["avg_win_r"], 3),
+        "avg_loss_r": _round(stats["avg_loss_r"], 3),
+        "expectancy_r": _round(stats["expectancy_r"], 4),
+        "net_r": _round(stats["net_r"], 3),
+        "max_consecutive_losses": stats["max_consecutive_losses"],
     }
 
 
+def _round(value, digits):
+    return None if value is None else round(value, digits)
+
+
+def backtest_symbol(
+    symbol: str,
+    candles_5m: list[Candle],
+    candles_15m: list[Candle],
+    thresholds: tuple[float, ...] = (50.0, 60.0, 70.0),
+    min_train_trades: int = 5,
+) -> dict:
+    """Chronological 60/20/20 train/validation/out-of-sample split. The confluence
+    threshold is chosen on train only (best expectancy with enough trades); validation
+    and out-of-sample are then reported with that threshold and nothing else is tuned."""
+    base = config_for(symbol)
+    n = len(candles_5m)
+    train_end, validation_end = int(n * 0.6), int(n * 0.8)
+    result = {"symbol": symbol, "candles_5m": n, "candles_15m": len(candles_15m)}
+    if n < base.min_candles_5m + 100:
+        result["error"] = f"insufficient history: {n} 5m candles"
+        return result
+    best, train_summaries = None, {}
+    for threshold in thresholds:
+        cfg = StrategyConfig(**{**base.__dict__, "min_score": threshold})
+        sim = simulate(symbol, candles_5m, candles_15m, cfg, 0, train_end)
+        summary = summarize_segment("train", sim, train_end)
+        train_summaries[threshold] = summary
+        expectancy = summary["expectancy_r"]
+        if summary["closed_trades"] >= min_train_trades and expectancy is not None:
+            if best is None or expectancy > train_summaries[best]["expectancy_r"]:
+                best = threshold
+    chosen = best if best is not None else base.min_score
+    cfg = StrategyConfig(**{**base.__dict__, "min_score": chosen})
+    validation = simulate(symbol, candles_5m, candles_15m, cfg, train_end, validation_end)
+    oos = simulate(symbol, candles_5m, candles_15m, cfg, validation_end, n)
+    result.update({
+        "chosen_min_score": chosen,
+        "threshold_selected_on_train": best is not None,
+        "train": train_summaries[chosen] if chosen in train_summaries else None,
+        "validation": summarize_segment("validation", validation, validation_end - train_end),
+        "out_of_sample": summarize_segment("out_of_sample", oos, n - validation_end),
+        "trades": validation["trades"] + oos["trades"],
+    })
+    return result
+
+
+async def run_backtest(
+    app_id: str, symbol: str, count: int, store: CandleStore | None = None, refresh: bool = True,
+) -> dict:
+    store = store or CandleStore("candle-history.sqlite3")
+    if refresh:
+        client = DerivClient(app_id, lambda *args: None)
+        for granularity in GRANULARITIES:
+            outcome = await sync_symbol(client, store, symbol, granularity, max(count, TARGET_CANDLES))
+            if not outcome["ok"]:
+                print(f"warning: sync {symbol}/{granularity}s failed: {outcome['error']}")
+    candles_5m = store.load(symbol, 300, count)
+    candles_15m = store.load(symbol, 900, count // 3 + 50)
+    return backtest_symbol(symbol, candles_5m, candles_15m)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Backtest the Deriv synthetic SMC strategy")
+    parser = argparse.ArgumentParser(description="Backtest the multi-timeframe strategy on stored history")
     parser.add_argument("--app-id", default="1089")
-    parser.add_argument("--symbol", default="R_100")
-    parser.add_argument("--count", type=int, default=15000)
+    parser.add_argument("--symbols", nargs="+", default=["R_50", "R_75", "1HZ50V", "1HZ75V", "JD50", "JD75"])
+    parser.add_argument("--count", type=int, default=TARGET_CANDLES)
+    parser.add_argument("--database", default="candle-history.sqlite3")
+    parser.add_argument("--offline", action="store_true", help="use stored candles only")
     parser.add_argument("--output", default="backtest-results.json")
     args = parser.parse_args()
-    result = asyncio.run(run_backtest(args.app_id, args.symbol, args.count))
+    store = CandleStore(args.database)
+    results = [
+        asyncio.run(run_backtest(args.app_id, symbol, args.count, store, not args.offline))
+        for symbol in args.symbols
+    ]
     with open(args.output, "w", encoding="utf-8") as output:
-        json.dump(result, output, indent=2)
-    print(json.dumps({key: value for key, value in result.items() if key != "trades"}, indent=2))
+        json.dump(results, output, indent=2)
+    for item in results:
+        print(json.dumps({k: v for k, v in item.items() if k != "trades"}, indent=2))
 
 
 if __name__ == "__main__":

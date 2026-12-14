@@ -7,3 +7,5 @@ backtest-results.json
 trade-results.sqlite3
 trade-results.sqlite3-shm
 trade-results.sqlite3-wal
+candle-history.sqlite3*
+*.history.sqlite3

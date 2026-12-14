@@ -348,11 +348,11 @@ def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path
     bot = SignalBot(tmp_path / "deriv-errors.sqlite3")
     calls = []
 
-    async def fail_get_candles(symbol, granularity, count):
-        calls.append((symbol, granularity, count))
+    async def fail_history(symbol, granularity, count, **kwargs):
+        calls.append((symbol, granularity))
         raise RuntimeError("Deriv endpoints unavailable (HTTP 520)")
 
-    bot.client.get_candles = fail_get_candles
+    bot.client.get_candles_history = fail_history
     market = FALLBACK_MARKETS[0].copy()
 
     signal, trend, error = asyncio.run(bot.get_setup(market))
@@ -360,35 +360,7 @@ def test_setup_returns_deriv_connection_error_instead_of_false_no_setup(tmp_path
     assert signal is None
     assert trend == ""
     assert "Deriv endpoints unavailable" in error
-    assert calls == [(market["symbol"], 900, 240)]
-    bot.db.close()
-
-
-def test_setup_uses_only_fresh_completed_15m_candles(tmp_path) -> None:
-    bot = SignalBot(tmp_path / "15m-setup.sqlite3")
-    market = FALLBACK_MARKETS[0].copy()
-    latest_epoch = int(time.time() // 900) * 900 - 900
-    offset = latest_epoch - 239 * 900
-    candles = [
-        Candle(candle.epoch + offset, candle.open, candle.high, candle.low, candle.close)
-        for candle in bullish_15m_setup()
-    ]
-    candles.append(Candle(latest_epoch + 900, 105.35, 105.6, 105.2, 105.5))
-    calls = []
-
-    async def get_candles(symbol, granularity, count):
-        calls.append((symbol, granularity, count))
-        return candles
-
-    bot.client.get_candles = get_candles
-
-    signal, reason, error = asyncio.run(bot.get_setup(market))
-
-    assert not error
-    assert calls == [(market["symbol"], 900, 240)]
-    assert reason == ""
-    assert signal is not None and signal.timeframe == "15m"
-    assert signal.trigger_epoch == latest_epoch
+    assert calls == [(market["symbol"], 300), (market["symbol"], 900)]
     bot.db.close()
 
 
@@ -413,7 +385,7 @@ def test_scan_reports_reasons_and_distinguishes_unavailable_data(tmp_path) -> No
 
     asyncio.run(exercise())
 
-    assert "First unmet condition in each direction" in sent[0]
+    assert "Why: buy: no recent liquidity sweep" in sent[0]
     assert "buy: no recent liquidity sweep" in sent[0]
     assert "v50: no setup (buy: no recent liquidity sweep" in sent[-1]
     assert "v75: data unavailable (feed unavailable)" in sent[-1]
@@ -439,7 +411,7 @@ def test_monitor_start_scan_reports_no_valid_setup(tmp_path) -> None:
 
     asyncio.run(bot.monitor_chat(None, 14, notify_no_setup=True))
 
-    assert "no valid 15m setup found" in sent[0]
+    assert "no valid setup found" in sent[0]
     assert bot.monitor_wakeup.is_set()
     bot.db.close()
 
